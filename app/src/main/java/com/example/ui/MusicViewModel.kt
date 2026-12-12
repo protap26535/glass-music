@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import androidx.palette.graphics.Palette
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -20,6 +21,8 @@ import com.example.player.MusicPlaybackManager
 import com.example.util.LrcParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -28,11 +31,7 @@ import java.io.File
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val TAG = "MusicViewModel"
     private val database: MusicDatabase by lazy {
-        androidx.room.Room.databaseBuilder(
-            application,
-            MusicDatabase::class.java,
-            "glass_music_database"
-        ).fallbackToDestructiveMigration().build()
+        MusicDatabase.getInstance(application)
     }
     private val repository: MusicRepository by lazy {
         MusicRepository(database.musicDao(), application)
@@ -48,6 +47,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     // User & Firebase Auth state
     val currentUser = com.example.firebase.FirebaseManager.currentUser
     val authError = com.example.firebase.FirebaseManager.authError
+
+    val wrappedCoordinator: com.example.wrapped.WrappedCoordinator by lazy {
+        com.example.wrapped.WrappedCoordinator(
+            context = application,
+            scope = viewModelScope,
+            musicDao = database.musicDao(),
+            musicRepository = repository,
+            playbackManager = playbackManager,
+            currentUserFlow = currentUser,
+            onlineArtistsProvider = { _onlineArtists.value + _adminArtists.value },
+            knownSongsProvider = {
+                (_allSongs.value + _allOnlinePublishedSongs.value + _onlineFeaturedSongs.value + _onlineTrendingSongs.value)
+                    .distinctBy { it.id.ifBlank { it.path } }
+            },
+            onlineAlbumsProvider = { _onlineAlbums.value },
+            playlistsProvider = { playlists.value }
+        )
+    }
 
     // Community Playlists state
     private val _communityPlaylists = MutableStateFlow<List<PublicPlaylist>>(emptyList())
@@ -213,28 +230,62 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val favorites: StateFlow<List<FavoriteEntity>> = repository.favorites
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val favoritePaths: StateFlow<Set<String>> = favorites
+        .map { list -> list.mapTo(HashSet(list.size * 2)) { it.songPath } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
     val recentlyPlayed: StateFlow<List<PlaybackHistoryEntity>> = repository.recentlyPlayed
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val mostPlayed: StateFlow<List<PlaybackHistoryEntity>> = repository.mostPlayed
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Search query
+    // Search query & active state
     val searchQuery = MutableStateFlow("")
+    private val _isSearchActive = MutableStateFlow(false)
+    val isSearchActive: StateFlow<Boolean> = _isSearchActive.asStateFlow()
 
-    // Active screen navigation state
-    private val _currentScreen = MutableStateFlow("home") // "home", "songs", "albums", "artists", "folders", "playlists", "settings"
+    // Active screen navigation state with history back stack
+    private val navigationBackStack = NavigationBackStack(NavigationBackStack.ROOT_ROUTE)
+    private val _backStack = MutableStateFlow(navigationBackStack.asList())
+    val backStack: StateFlow<List<String>> = _backStack.asStateFlow()
+
+    private val _currentScreen = MutableStateFlow(navigationBackStack.current) // "home", "songs", "albums", "artists", "folders", "playlists", "settings"
     val currentScreen: StateFlow<String> = _currentScreen.asStateFlow()
 
-    // Lyrics State
-    private val _currentLyrics = MutableStateFlow("Loading lyrics...")
-    val currentLyrics: StateFlow<String> = _currentLyrics.asStateFlow()
+    val canNavigateBack: Boolean
+        get() = navigationBackStack.canGoBack
 
-    private val _isLyricsSynced = MutableStateFlow(false)
-    val isLyricsSynced: StateFlow<Boolean> = _isLyricsSynced.asStateFlow()
+    // Lyrics State (managed by race-free LyricsCoordinator)
+    private val lyricsCoordinator: LyricsCoordinator by lazy {
+        LyricsCoordinator(
+            scope = viewModelScope,
+            resolveLyrics = { song -> repository.resolveLyrics(song) },
+            aiLyricsGenerator = { title, artist -> GeminiService.fetchLyricsResult(title, artist) },
+            saveLocalLyrics = { song, lyricsText, isSynced ->
+                repository.saveGeneratedLyrics(song, lyricsText, isSynced)
+            },
+            clearLocalCache = { song -> repository.clearLyricsCache(song) },
+            saveBackendLyrics = { song, lyricsText, isSynced ->
+                persistAiLyricsToBackendIfAuthorized(song, lyricsText, isSynced)
+            },
+            onSongUpdated = { updatedSong ->
+                playbackManager.updateSongInQueue(updatedSong)
+            }
+        )
+    }
 
-    private val _lrcLines = MutableStateFlow<List<LrcLine>>(emptyList())
-    val lrcLines: StateFlow<List<LrcLine>> = _lrcLines.asStateFlow()
+    val lyricsUiState: StateFlow<LyricsUiState>
+        get() = lyricsCoordinator.lyricsUiState
+
+    val currentLyrics: StateFlow<String>
+        get() = lyricsCoordinator.currentLyrics
+
+    val isLyricsSynced: StateFlow<Boolean>
+        get() = lyricsCoordinator.isLyricsSynced
+
+    val lrcLines: StateFlow<List<LrcLine>>
+        get() = lyricsCoordinator.lrcLines
 
     private val sharedPrefs = application.getSharedPreferences("glass_music_prefs", android.content.Context.MODE_PRIVATE)
 
@@ -251,21 +302,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         updateLyricsOffset(newOffset)
     }
 
-    private val _isGeneratingLyrics = MutableStateFlow(false)
-    val isGeneratingLyrics: StateFlow<Boolean> = _isGeneratingLyrics.asStateFlow()
+    val isGeneratingLyrics: StateFlow<Boolean>
+        get() = lyricsCoordinator.isGeneratingLyrics
 
-    private val _lyricsError = MutableStateFlow<String?>(null)
-    val lyricsError: StateFlow<String?> = _lyricsError.asStateFlow()
+    val lyricsError: StateFlow<String?>
+        get() = lyricsCoordinator.lyricsError
 
-    // Dynamic Artwork Colors
-    private val _artworkColor = MutableStateFlow(Color(0xFF0F172A)) // Default deep slate
+    // Dynamic Artwork Colors (neutral charcoal/graphite/silver-gray until artwork is extracted)
+    private val _artworkColor = MutableStateFlow(Color(0xFF3A3D42))
     val artworkColor: StateFlow<Color> = _artworkColor.asStateFlow()
 
-    private val _artworkColorSecondary = MutableStateFlow(Color(0xFF1E293B))
+    private val _artworkColorSecondary = MutableStateFlow(Color(0xFF282B30))
     val artworkColorSecondary: StateFlow<Color> = _artworkColorSecondary.asStateFlow()
 
-    private val _artworkColorTertiary = MutableStateFlow(Color(0xFF0F172A))
+    private val _artworkColorTertiary = MutableStateFlow(Color(0xFF52565E))
     val artworkColorTertiary: StateFlow<Color> = _artworkColorTertiary.asStateFlow()
+
+    private var colorExtractionJob: Job? = null
 
     private val _artworkBitmap = MutableStateFlow<Bitmap?>(null)
     val artworkBitmap: StateFlow<Bitmap?> = _artworkBitmap.asStateFlow()
@@ -279,10 +332,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         loadSongs()
         loadOnlineMusic()
-        loadAllOnlinePublishedSongs(force = true)
         loadCommunityPlaylists()
         refreshCacheSize()
         observeCurrentSong()
+        wrappedCoordinator.onWrappedBecameUnavailable = {
+            clearWrappedFromBackStack()
+        }
+        wrappedCoordinator.start()
+    }
+
+    override fun onCleared() {
+        wrappedCoordinator.flushAnalytics()
+        super.onCleared()
+    }
+
+    fun playWrappedSongs(personal: com.example.wrapped.PersonalWrappedData, startIndex: Int = 0) {
+        val queue = wrappedCoordinator.buildPlayableSongsForPersonal(personal)
+        if (queue.isNotEmpty()) {
+            playbackManager.setPlaybackOriginContext("wrapped")
+            playbackManager.setQueue(queue, startIndex.coerceIn(0, queue.lastIndex), autoPlay = true)
+        }
     }
 
     private var lastHomeScreenVisitTime = 0L
@@ -301,34 +370,39 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 val uid = currentUser.value?.uid
                 val history = recentlyPlayed.value
                 val favs = favorites.value
-                val featured = onlineRepository.getFeaturedSongs(
-                    userId = uid,
-                    roomRecentlyPlayed = history,
-                    roomFavorites = favs,
-                    recordHistory = true
-                )
-                if (featured.isNotEmpty()) {
-                    _onlineFeaturedSongs.value = featured
-                }
                 val currentGenre = _onlineGenreFilter.value
-                if (currentGenre != "All") {
-                    val genreSongs = onlineRepository.getSongsByGenre(
-                        genre = currentGenre,
-                        userId = uid,
-                        roomRecentlyPlayed = history,
-                        roomFavorites = favs
-                    )
-                    if (genreSongs.isNotEmpty()) {
-                        _onlineTrendingSongs.value = genreSongs
+                coroutineScope {
+                    val featuredDeferred = async {
+                        onlineRepository.getFeaturedSongs(
+                            userId = uid,
+                            roomRecentlyPlayed = history,
+                            roomFavorites = favs,
+                            recordHistory = true
+                        )
                     }
-                } else {
-                    val trending = onlineRepository.getTrendingSongs(
-                        userId = uid,
-                        roomRecentlyPlayed = history,
-                        roomFavorites = favs
-                    )
-                    if (trending.isNotEmpty()) {
-                        _onlineTrendingSongs.value = trending
+                    val secondaryDeferred = async {
+                        if (currentGenre != "All") {
+                            onlineRepository.getSongsByGenre(
+                                genre = currentGenre,
+                                userId = uid,
+                                roomRecentlyPlayed = history,
+                                roomFavorites = favs
+                            )
+                        } else {
+                            onlineRepository.getTrendingSongs(
+                                userId = uid,
+                                roomRecentlyPlayed = history,
+                                roomFavorites = favs
+                            )
+                        }
+                    }
+                    val featured = featuredDeferred.await()
+                    if (featured.isNotEmpty()) {
+                        _onlineFeaturedSongs.value = featured
+                    }
+                    val secondary = secondaryDeferred.await()
+                    if (secondary.isNotEmpty()) {
+                        _onlineTrendingSongs.value = secondary
                     }
                 }
             } catch (e: Exception) {
@@ -337,42 +411,86 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadOnlineMusic() {
+    private var onlineSearchJob: Job? = null
+    private var onlineLibrarySearchJob: Job? = null
+
+    fun loadOnlineMusic(forceRefresh: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             _isOnlineLoading.value = true
+            _isOnlineLibraryLoading.value = true
+            _onlineLibraryError.value = null
             try {
-                val uid = currentUser.value?.uid
-                val history = recentlyPlayed.value
-                val favs = favorites.value
-                _onlineFeaturedSongs.value = onlineRepository.getFeaturedSongs(
-                    userId = uid,
-                    roomRecentlyPlayed = history,
-                    roomFavorites = favs,
-                    recordHistory = true
-                )
-                _onlineTrendingSongs.value = onlineRepository.getTrendingSongs(
-                    userId = uid,
-                    roomRecentlyPlayed = history,
-                    roomFavorites = favs
-                )
-                _onlineArtists.value = onlineRepository.getFeaturedArtists()
-                _onlineAlbums.value = onlineRepository.getAlbums()
+                if (forceRefresh) {
+                    onlineRepository.invalidateCatalogCache()
+                }
+                coroutineScope {
+                    // Launch independent artists and albums requests concurrently with the song catalog
+                    val artistsDeferred = async { onlineRepository.getFeaturedArtists() }
+                    val albumsDeferred = async { onlineRepository.getAlbums() }
+                    val catalogRes = onlineRepository.getAllPublishedSongs(limit = 300, forceRefresh = forceRefresh)
+
+                    if (catalogRes.isSuccess) {
+                        val catalogList = catalogRes.getOrNull() ?: emptyList()
+                        _allOnlinePublishedSongs.value = catalogList
+                        if (onlineSearchQuery.value.isBlank()) {
+                            _onlineLibraryFilteredSongs.value = catalogList
+                        }
+                        _onlineLibraryError.value = null
+                    } else {
+                        val ex = catalogRes.exceptionOrNull()
+                        val errorMsg = if (ex is java.net.UnknownHostException || ex is java.io.IOException) {
+                            "No Internet Connection"
+                        } else {
+                            ex?.message ?: "Unable to load online library"
+                        }
+                        _onlineLibraryError.value = errorMsg
+                    }
+                    // Unblock the online Songs library tab immediately once the catalog is resolved
+                    _isOnlineLibraryLoading.value = false
+
+                    val uid = currentUser.value?.uid
+                    val history = recentlyPlayed.value
+                    val favs = favorites.value
+                    val featuredDeferred = async {
+                        onlineRepository.getFeaturedSongs(
+                            userId = uid,
+                            roomRecentlyPlayed = history,
+                            roomFavorites = favs,
+                            recordHistory = true
+                        )
+                    }
+                    val trendingDeferred = async {
+                        onlineRepository.getTrendingSongs(
+                            userId = uid,
+                            roomRecentlyPlayed = history,
+                            roomFavorites = favs
+                        )
+                    }
+
+                    _onlineFeaturedSongs.value = featuredDeferred.await()
+                    _onlineTrendingSongs.value = trendingDeferred.await()
+                    _onlineArtists.value = artistsDeferred.await()
+                    _onlineAlbums.value = albumsDeferred.await()
+                    wrappedCoordinator.onCatalogUpdated()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load online music: ${e.message}", e)
             } finally {
                 _isOnlineLoading.value = false
+                _isOnlineLibraryLoading.value = false
             }
         }
-        loadAllOnlinePublishedSongs(force = true)
         loadAdminArtists()
     }
 
     fun searchOnline(query: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (query.isBlank()) {
-                _onlineSearchResults.value = emptyList()
-                return@launch
-            }
+        onlineSearchJob?.cancel()
+        if (query.isBlank()) {
+            _onlineSearchResults.value = emptyList()
+            return
+        }
+        onlineSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(250L)
             _isOnlineLoading.value = true
             try {
                 _onlineSearchResults.value = onlineRepository.searchSongs(query)
@@ -439,8 +557,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveSupabaseConfig(url: String, anonKey: String, cdnUrl: String) {
         SupabaseConfig.saveCustomConfig(url, anonKey, cdnUrl)
-        loadOnlineMusic()
-        loadAllOnlinePublishedSongs(force = true)
+        loadOnlineMusic(forceRefresh = true)
         testSupabaseConnection()
     }
 
@@ -448,11 +565,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _isOnlineLibraryLoading.value = true
             _onlineLibraryError.value = null
-            if (force) {
-                onlineRepository.testDirectSupabaseSongsQuery()
-            }
             try {
-                val res = onlineRepository.getAllPublishedSongs(limit = 300)
+                val res = onlineRepository.getAllPublishedSongs(limit = 300, forceRefresh = force)
                 if (res.isSuccess) {
                     val list = res.getOrNull() ?: emptyList()
                     _allOnlinePublishedSongs.value = list
@@ -480,34 +594,34 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun searchOnlinePublishedLibrary(query: String) {
         onlineSearchQuery.value = query
-        viewModelScope.launch(Dispatchers.IO) {
-            if (query.isBlank()) {
-                _onlineLibraryFilteredSongs.value = _allOnlinePublishedSongs.value
-                return@launch
-            }
+        onlineLibrarySearchJob?.cancel()
+        if (query.isBlank()) {
+            _onlineLibraryFilteredSongs.value = _allOnlinePublishedSongs.value
+            return
+        }
+        val localMatches = _allOnlinePublishedSongs.value.filter {
+            it.title.contains(query, ignoreCase = true) ||
+            it.artist.contains(query, ignoreCase = true) ||
+            it.album.contains(query, ignoreCase = true) ||
+            it.genre.contains(query, ignoreCase = true)
+        }
+        _onlineLibraryFilteredSongs.value = localMatches
+
+        onlineLibrarySearchJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(250L)
             _isOnlineLibraryLoading.value = true
             try {
-                val localMatches = _allOnlinePublishedSongs.value.filter {
-                    it.title.contains(query, ignoreCase = true) ||
-                    it.artist.contains(query, ignoreCase = true) ||
-                    it.album.contains(query, ignoreCase = true) ||
-                    it.genre.contains(query, ignoreCase = true)
-                }
                 val remoteMatches = try {
                     onlineRepository.searchSongs(query)
-                } catch (t: Throwable) {
+                } catch (_: Throwable) {
                     emptyList()
                 }
-                val combined = (localMatches + remoteMatches).distinctBy { it.id.ifBlank { it.path } }
-                _onlineLibraryFilteredSongs.value = combined
+                if (remoteMatches.isNotEmpty()) {
+                    val combined = (localMatches + remoteMatches).distinctBy { it.id.ifBlank { it.path } }
+                    _onlineLibraryFilteredSongs.value = combined
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Online library search error: ${e.message}", e)
-                _onlineLibraryFilteredSongs.value = _allOnlinePublishedSongs.value.filter {
-                    it.title.contains(query, ignoreCase = true) ||
-                    it.artist.contains(query, ignoreCase = true) ||
-                    it.album.contains(query, ignoreCase = true) ||
-                    it.genre.contains(query, ignoreCase = true)
-                }
             } finally {
                 _isOnlineLibraryLoading.value = false
             }
@@ -533,219 +647,510 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun playOnlineSong(song: Song, queue: List<Song> = emptyList()) {
         val playQueue = if (queue.isNotEmpty()) queue else listOf(song)
         val idx = playQueue.indexOfFirst { it.id == song.id || it.path == song.path }.coerceAtLeast(0)
+        playbackManager.setPlaybackOriginContext("library")
         playbackManager.setQueue(playQueue, idx, autoPlay = true)
     }
 
+    private val _pendingOpenPlayerFromDeepLink = MutableStateFlow<Long?>(null)
+    val pendingOpenPlayerFromDeepLink: StateFlow<Long?> = _pendingOpenPlayerFromDeepLink.asStateFlow()
+
+    private val _deepLinkFallbackMessage = MutableStateFlow<String?>(null)
+    val deepLinkFallbackMessage: StateFlow<String?> = _deepLinkFallbackMessage.asStateFlow()
+
+    fun consumePendingOpenPlayerFromDeepLink() {
+        _pendingOpenPlayerFromDeepLink.value = null
+    }
+
+    fun consumeDeepLinkFallbackMessage() {
+        _deepLinkFallbackMessage.value = null
+    }
+
+    private var lastDeepLinkSongId: String? = null
+    private var lastDeepLinkHandledAtMs: Long = 0L
+    private var deepLinkPlaybackJob: Job? = null
+
     fun playSongById(songId: String) {
-        viewModelScope.launch {
-            val allOnline = _onlineFeaturedSongs.value + _onlineTrendingSongs.value + _adminSongs.value
-            val song = allOnline.find { it.id == songId } ?: _allSongs.value.find { it.id == songId }
-            if (song != null) {
-                playOnlineSong(song)
+        val cleanId = songId.trim()
+        if (cleanId.isBlank()) return
+
+        val now = System.currentTimeMillis()
+        if (cleanId == lastDeepLinkSongId && (now - lastDeepLinkHandledAtMs) < 1500L) {
+            Log.d("GlassMusicPublish", "Skipped duplicate deep-link playback within 1.5s for songId=$cleanId")
+            return
+        }
+        lastDeepLinkSongId = cleanId
+        lastDeepLinkHandledAtMs = now
+        Log.i("GlassMusicPublish", "Deep-link resolution started for songId=$cleanId")
+
+        // Avoid duplicate playback initialization if this exact song is already active
+        if (playbackManager.currentSong.value?.id == cleanId) {
+            Log.d("GlassMusicPublish", "Song $cleanId already active; opening player sheet")
+            _pendingOpenPlayerFromDeepLink.value = System.nanoTime()
+            return
+        }
+
+        deepLinkPlaybackJob?.cancel()
+        deepLinkPlaybackJob = viewModelScope.launch {
+            val inMemoryMatch = findLoadedSongById(cleanId)
+            val resolvedSong = if (inMemoryMatch != null) {
+                Log.d("GlassMusicPublish", "Resolved deep-link songId=$cleanId from in-memory catalog")
+                inMemoryMatch
             } else {
-                kotlinx.coroutines.delay(1200)
-                val retriedAll = _onlineFeaturedSongs.value + _onlineTrendingSongs.value + _adminSongs.value
-                val retried = retriedAll.find { it.id == songId } ?: _allSongs.value.find { it.id == songId }
-                if (retried != null) {
-                    playOnlineSong(retried)
+                Log.d("GlassMusicPublish", "Fetching deep-link songId=$cleanId directly from Supabase")
+                val directRes = onlineRepository.fetchSongById(cleanId)
+                val fetched = directRes.getOrNull()
+                if (fetched != null) {
+                    if (fetched.isOnline && _allOnlinePublishedSongs.value.none { it.id == fetched.id }) {
+                        _allOnlinePublishedSongs.value = listOf(fetched) + _allOnlinePublishedSongs.value
+                    }
+                    if (_onlineFeaturedSongs.value.isEmpty()) {
+                        loadOnlineMusic()
+                    }
+                    fetched
+                } else {
+                    if (directRes.isFailure) {
+                        Log.w("GlassMusicPublish", "Direct fetchSongById($cleanId) failed: ${directRes.exceptionOrNull()?.message}")
+                    }
+                    // Last check in case startup catalog load populated lists concurrently
+                    findLoadedSongById(cleanId)
                 }
+            }
+
+            if (resolvedSong != null) {
+                val catalog = if (resolvedSong.isOnline) {
+                    (_allOnlinePublishedSongs.value + _onlineFeaturedSongs.value + _onlineTrendingSongs.value)
+                        .distinctBy { it.id.ifBlank { it.path } }
+                } else {
+                    _allSongs.value.distinctBy { it.id.ifBlank { it.path } }
+                }
+                val queue = if (catalog.any { it.id == resolvedSong.id }) catalog else listOf(resolvedSong) + catalog
+                Log.i("GlassMusicPublish", "Starting playback for deep-link song '${resolvedSong.title}' ($cleanId)")
+                playOnlineSong(resolvedSong, queue)
+                _pendingOpenPlayerFromDeepLink.value = System.nanoTime()
+            } else {
+                Log.w("GlassMusicPublish", "Deep-link target song unavailable: id=$cleanId")
+                navigateTo(NavigationBackStack.ROOT_ROUTE)
+                _pendingOpenPlayerFromDeepLink.value = null
+                _deepLinkFallbackMessage.value = "This song is currently unavailable. Explore more tracks on Glass Music."
             }
         }
     }
 
+    private fun findLoadedSongById(songId: String): Song? {
+        return _allOnlinePublishedSongs.value.firstOrNull { it.id == songId }
+            ?: _onlineFeaturedSongs.value.firstOrNull { it.id == songId }
+            ?: _onlineTrendingSongs.value.firstOrNull { it.id == songId }
+            ?: _adminSongs.value.firstOrNull { it.id == songId }
+            ?: _allSongs.value.firstOrNull { it.id == songId }
+    }
+
+    private var loadSongsJob: Job? = null
+
     private fun loadSongs() {
-        viewModelScope.launch(Dispatchers.IO) {
+        if (loadSongsJob?.isActive == true) {
+            repository.triggerLocalRefresh()
+            return
+        }
+        loadSongsJob?.cancel()
+        loadSongsJob = viewModelScope.launch(Dispatchers.IO) {
             repository.loadAllSongs().collect { songs ->
                 _allSongs.value = songs
             }
         }
     }
 
-    private var lyricsJob: Job? = null
+    private var lastObservedSongPath: String? = null
     private fun observeCurrentSong() {
         viewModelScope.launch {
             playbackManager.currentSong.collect { song ->
                 if (song != null) {
-                    // Record play history
-                    repository.recordSongPlayed(song)
-                    if (song.isOnline) {
-                        onlineRepository.recordRecentlyPlayed(song, 0L)
-                    }
-                    onlineRepository.recommender.recordSongPlayed(song, currentUser.value?.uid)
-                    
-                    // Extract dynamic artwork & colors
-                    extractArtworkAndColors(song)
+                    val isNewTrack = lastObservedSongPath != song.path
+                    lastObservedSongPath = song.path
+                    if (isNewTrack) {
+                        // Record play history only when switching tracks
+                        repository.recordSongPlayed(song)
+                        if (song.isOnline) {
+                            onlineRepository.recordRecentlyPlayed(song, 0L)
+                        }
+                        onlineRepository.recommender.recordSongPlayed(song, currentUser.value?.uid)
 
-                    // Fetch lyrics
-                    fetchLyrics(song)
+                        // Extract dynamic artwork & colors
+                        extractArtworkAndColors(song)
+                    }
+
+                    // Resolve/refresh lyrics via coordinator (deduplicates unchanged songs)
+                    lyricsCoordinator.onActiveSongChanged(song)
                 } else {
-                    _artworkColor.value = Color(0xFF0F172A)
-                    _artworkColorSecondary.value = Color(0xFF1E293B)
-                    _artworkColorTertiary.value = Color(0xFF0F172A)
+                    lastObservedSongPath = null
+                    colorExtractionJob?.cancel()
+                    _artworkColor.value = Color(0xFF3A3D42)
+                    _artworkColorSecondary.value = Color(0xFF282B30)
+                    _artworkColorTertiary.value = Color(0xFF52565E)
                     _artworkBitmap.value = null
-                    _currentLyrics.value = "No song playing"
-                    _isLyricsSynced.value = false
-                    _lrcLines.value = emptyList()
+                    lyricsCoordinator.onActiveSongChanged(null)
                 }
             }
         }
     }
 
-    // Memory cache for embedded artwork to prevent redundant disk reads & UI freezes
-    private val artworkCache = java.util.Collections.synchronizedMap(HashMap<String, ByteArray?>())
-    // Memory cache for dynamic palette colors to make track switching instantaneous
-    private val songColorsCache = java.util.Collections.synchronizedMap(HashMap<String, Triple<Color, Color, Color>>())
+    // Bounded byte-aware LRU cache for embedded artwork to prevent unbounded heap growth
+    private val artworkCacheMaxBytes = ((Runtime.getRuntime().maxMemory() / 16L).toInt()).coerceIn(2 * 1024 * 1024, 8 * 1024 * 1024)
+    private val artworkCache = object : android.util.LruCache<String, ByteArray>(artworkCacheMaxBytes) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
+    }
+    private val missingArtworkCache = android.util.LruCache<String, Boolean>(512)
+
+    // Bounded LRU cache for dynamic palette colors to make track switching instantaneous
+    private val songColorsCache = android.util.LruCache<String, Triple<Color, Color, Color>>(256)
+
+    fun getCachedArtworkFast(songPath: String): ByteArray? = artworkCache.get(songPath)
+
+    fun isArtworkKnownMissing(songPath: String): Boolean = missingArtworkCache.get(songPath) == true
 
     suspend fun getSongArtwork(songPath: String): ByteArray? {
-        if (artworkCache.containsKey(songPath)) {
-            return artworkCache[songPath]
+        artworkCache.get(songPath)?.let { return it }
+        if (missingArtworkCache.get(songPath) == true) {
+            return null
         }
         val bytes = repository.getEmbeddedArtwork(songPath)
-        artworkCache[songPath] = bytes
+        if (bytes != null && bytes.isNotEmpty()) {
+            artworkCache.put(songPath, bytes)
+        } else {
+            missingArtworkCache.put(songPath, true)
+        }
         return bytes
     }
 
     fun generateLyrics(song: Song) {
-        lyricsJob?.cancel()
-        lyricsJob = viewModelScope.launch {
-            _isGeneratingLyrics.value = true
-            _lyricsError.value = null
-            _currentLyrics.value = "Generating and fetching lyrics..."
-            _isLyricsSynced.value = false
-            _lrcLines.value = emptyList()
+        lyricsCoordinator.generateLyrics(song) { playbackManager.currentSong.value }
+    }
 
-            try {
-                // Force online refetch from Gemini and update cache
-                val online = GeminiService.fetchLyricsOnline(song.title, song.artist)
-                if (online != null) {
-                    database.musicDao().cacheLyrics(
-                        LyricsCacheEntity(
-                            songPath = song.path,
-                            lyricsText = online.lyricsText,
-                            isSynced = online.isSynced
-                        )
-                    )
-                    _currentLyrics.value = online.lyricsText
-                    _isLyricsSynced.value = online.isSynced
-                    if (online.isSynced) {
-                        _lrcLines.value = parseLrc(online.lyricsText)
-                    }
-                } else {
-                    _lyricsError.value = "Could not find lyrics online."
-                    _currentLyrics.value = "Lyrics unavailable for this track."
-                }
-            } catch (e: Exception) {
-                _lyricsError.value = "Error: ${e.message}"
-                _currentLyrics.value = "Failed to fetch lyrics: ${e.message}"
-            } finally {
-                _isGeneratingLyrics.value = false
+    private suspend fun persistAiLyricsToBackendIfAuthorized(
+        song: Song,
+        lyricsText: String,
+        isSynced: Boolean
+    ): Song? {
+        if (!song.isOnline) return null
+        if (!song.lyricsUrl.isNullOrBlank() || !song.lyricsLrcUrl.isNullOrBlank()) return null
+        if (!com.example.firebase.FirebaseManager.isAdmin()) return null
+        if (!onlineRepository.isValidUuid(song.id)) return null
+
+        return try {
+            val ext = if (isSynced) "lrc" else "txt"
+            val sanitizedName = AdminMediaHelper.sanitizeStorageFileName("${song.title}_ai_lyrics", ext)
+            val mime = if (isSynced) "application/x-subrip" else "text/plain"
+            val uploadRes = onlineRepository.uploadStorageFile(
+                bucket = "lyrics",
+                path = sanitizedName,
+                bytes = lyricsText.toByteArray(Charsets.UTF_8),
+                mimeType = mime,
+                routingKey = sanitizedName
+            )
+            val uploadedUrl = uploadRes.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+            val updateRes = onlineRepository.updateSong(
+                song.id,
+                mapOf(
+                    "lyrics_url" to uploadedUrl,
+                    "lyrics_lrc_url" to uploadedUrl
+                )
+            )
+            if (updateRes.isSuccess) {
+                song.copy(lyricsUrl = uploadedUrl, lyricsLrcUrl = uploadedUrl)
+            } else {
+                null
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "Optional backend lyrics sync skipped: ${e.message}")
+            null
+        }
+    }
+
+    private fun decodeDownsampledPaletteBitmap(bytes: ByteArray, targetSizePx: Int = 64): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var inSampleSize = 1
+            if (bounds.outWidth > targetSizePx || bounds.outHeight > targetSizePx) {
+                val halfW = bounds.outWidth / 2
+                val halfH = bounds.outHeight / 2
+                while ((halfW / inSampleSize) >= targetSizePx && (halfH / inSampleSize) >= targetSizePx) {
+                    inSampleSize *= 2
+                }
+            }
+            val opts = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                this.inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Throwable) {
+            null
         }
     }
 
     private fun extractArtworkAndColors(song: Song) {
         // Fast path: instant cached color restore
-        songColorsCache[song.path]?.let { cachedColors ->
+        songColorsCache.get(song.path)?.let { cachedColors ->
+            colorExtractionJob?.cancel()
             _artworkColor.value = cachedColors.first
             _artworkColorSecondary.value = cachedColors.second
             _artworkColorTertiary.value = cachedColors.third
+            return
         }
 
-        viewModelScope.launch {
-            val bytes = getSongArtwork(song.path)
+        colorExtractionJob?.cancel()
+        colorExtractionJob = viewModelScope.launch {
+            val canReadLocalEmbedded = !song.isOnline ||
+                song.path.startsWith("/") ||
+                song.path.startsWith("file://", ignoreCase = true) ||
+                song.path.startsWith("content://", ignoreCase = true)
+
+            val bytes = if (canReadLocalEmbedded) getSongArtwork(song.path) else null
             if (bytes != null) {
-                val bitmap = withContext(Dispatchers.Default) {
+                val colors = withContext(Dispatchers.Default) {
+                    val sampled = decodeDownsampledPaletteBitmap(bytes, targetSizePx = 64) ?: return@withContext null
                     try {
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    } catch (e: Exception) {
-                        null
+                        extractMaterialPaletteColors(sampled)
+                    } finally {
+                        if (!sampled.isRecycled) {
+                            sampled.recycle()
+                        }
                     }
                 }
-                if (bitmap != null) {
-                    _artworkBitmap.value = bitmap
-                    val colors = withContext(Dispatchers.Default) {
-                        extractMaterialPaletteColors(bitmap)
+                if (colors != null) {
+                    songColorsCache.put(song.path, colors)
+                    if (lastObservedSongPath == song.path) {
+                        _artworkColor.value = colors.first
+                        _artworkColorSecondary.value = colors.second
+                        _artworkColorTertiary.value = colors.third
                     }
-                    songColorsCache[song.path] = colors
-                    _artworkColor.value = colors.first
-                    _artworkColorSecondary.value = colors.second
-                    _artworkColorTertiary.value = colors.third
                     return@launch
                 }
             }
-            // Fallback: dynamic background color based on unique placeholder color to keep beautiful Glass aesthetic!
-            _artworkBitmap.value = null
-            val hash = (song.title + song.artist).hashCode()
-            val gradientColors = listOf(
-                Color(0xFF8E24AA), Color(0xFFFF1744), Color(0xFF00E676), Color(0xFFFF9100),
-                Color(0xFF1DE9B6), Color(0xFF3D5AFE), Color(0xFFF50057), Color(0xFF311B92)
-            )
-            val baseColor = gradientColors[Math.abs(hash % gradientColors.size)]
-            val secondColor = gradientColors[Math.abs((hash + 1) % gradientColors.size)]
-            val thirdColor = gradientColors[Math.abs((hash + 2) % gradientColors.size)]
-            
+
+            // Online / URL artwork color extraction reusing Coil's existing cache (no redundant full-res decode)
+            val rawCoverUrl = if (song.isOnline) {
+                AudioSourceResolver.resolveArtworkUri(song) ?: song.coverUrl ?: song.artworkUri
+            } else {
+                val localUri = song.coverUrl ?: song.artworkUri
+                localUri?.takeIf {
+                    it.startsWith("http://", ignoreCase = true) ||
+                        it.startsWith("https://", ignoreCase = true) ||
+                        it.startsWith("content://", ignoreCase = true) ||
+                        it.startsWith("file://", ignoreCase = true)
+                }
+            }
+            val sanitizedCoverUrl = if (!rawCoverUrl.isNullOrBlank() && !rawCoverUrl.equals("null", ignoreCase = true)) {
+                AudioSourceResolver.sanitizeArtworkUrl(rawCoverUrl)
+            } else {
+                null
+            }
+            if (!sanitizedCoverUrl.isNullOrBlank()) {
+                val onlineColors = withContext(Dispatchers.IO) {
+                    try {
+                        val appContext = getApplication<Application>()
+                        val loader = coil.Coil.imageLoader(appContext)
+                        val request = coil.request.ImageRequest.Builder(appContext)
+                            .data(sanitizedCoverUrl)
+                            .size(64, 64)
+                            .allowHardware(false)
+                            .build()
+                        val result = loader.execute(request)
+                        if (result is coil.request.SuccessResult) {
+                            val bmp = (result.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                            if (bmp != null && !bmp.isRecycled) {
+                                withContext(Dispatchers.Default) {
+                                    extractMaterialPaletteColors(bmp)
+                                }
+                            } else {
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                if (onlineColors != null) {
+                    songColorsCache.put(song.path, onlineColors)
+                    if (lastObservedSongPath == song.path) {
+                        _artworkColor.value = onlineColors.first
+                        _artworkColorSecondary.value = onlineColors.second
+                        _artworkColorTertiary.value = onlineColors.third
+                    }
+                    return@launch
+                }
+            }
+
+            // Neutral charcoal/graphite fallback when artwork is unavailable (never fixed emerald/purple)
             val fallbackColors = Triple(
-                baseColor.copy(alpha = 0.35f),
-                secondColor.copy(alpha = 0.35f),
-                thirdColor.copy(alpha = 0.35f)
+                Color(0xFF3A3D42),
+                Color(0xFF282B30),
+                Color(0xFF52565E)
             )
-            songColorsCache[song.path] = fallbackColors
-            _artworkColor.value = fallbackColors.first
-            _artworkColorSecondary.value = fallbackColors.second
-            _artworkColorTertiary.value = fallbackColors.third
+            // Only cache fallback for local songs; online tracks may load artwork once reconnected
+            if (!song.isOnline) {
+                songColorsCache.put(song.path, fallbackColors)
+            }
+            if (lastObservedSongPath == song.path) {
+                _artworkColor.value = fallbackColors.first
+                _artworkColorSecondary.value = fallbackColors.second
+                _artworkColorTertiary.value = fallbackColors.third
+            }
         }
     }
 
     private fun extractMaterialPaletteColors(bitmap: Bitmap): Triple<Color, Color, Color> {
         return try {
             // Downscale to fast 48x48 sample for instantaneous palette calculation
-            val sampleBitmap = if (bitmap.width > 64 || bitmap.height > 64) {
+            val sampleBitmap = if (bitmap.width > 48 || bitmap.height > 48) {
                 Bitmap.createScaledBitmap(bitmap, 48, 48, false)
             } else {
                 bitmap
             }
-            val palette = Palette.from(sampleBitmap)
-                .maximumColorCount(16)
-                .clearFilters()
-                .generate()
-            if (sampleBitmap != bitmap) {
-                sampleBitmap.recycle()
+            try {
+                // Analyze overall chromaticity so grayscale / B&W covers with tiny corner badges stay neutral
+                val w = sampleBitmap.width.coerceAtLeast(1)
+                val h = sampleBitmap.height.coerceAtLeast(1)
+                val pixels = IntArray(w * h)
+                sampleBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                val hsv = FloatArray(3)
+                var validCount = 0
+                var chromaticCount = 0
+                var satSum = 0f
+                var lumaSum = 0f
+                for (px in pixels) {
+                    if (android.graphics.Color.alpha(px) < 128) continue
+                    validCount++
+                    android.graphics.Color.colorToHSV(px, hsv)
+                    satSum += hsv[1]
+                    val r = android.graphics.Color.red(px) / 255f
+                    val g = android.graphics.Color.green(px) / 255f
+                    val b = android.graphics.Color.blue(px) / 255f
+                    lumaSum += 0.299f * r + 0.587f * g + 0.114f * b
+                    if (hsv[1] > 0.14f && hsv[2] > 0.08f && !(hsv[2] > 0.94f && hsv[1] < 0.10f)) {
+                        chromaticCount++
+                    }
+                }
+                if (validCount == 0) {
+                    return Triple(Color(0xFF3A3D42), Color(0xFF282B30), Color(0xFF52565E))
+                }
+                val chromaticRatio = chromaticCount.toFloat() / validCount.toFloat()
+                val avgSat = satSum / validCount.toFloat()
+                val avgLuma = (lumaSum / validCount.toFloat()).coerceIn(0.08f, 0.92f)
+                if (chromaticRatio < 0.06f || avgSat < 0.07f) {
+                    val pV = (0.26f + avgLuma * 0.24f).coerceIn(0.24f, 0.52f)
+                    val sV = (0.18f + avgLuma * 0.16f).coerceIn(0.16f, 0.36f)
+                    val tV = (0.42f + avgLuma * 0.24f).coerceIn(0.38f, 0.68f)
+                    return Triple(
+                        Color.hsv(0f, 0f, pV),
+                        Color.hsv(0f, 0f, sV),
+                        Color.hsv(0f, 0f, tV)
+                    )
+                }
+
+                val palette = Palette.from(sampleBitmap)
+                    .maximumColorCount(16)
+                    .clearFilters()
+                    .generate()
+
+                val swatchesByPop = palette.swatches.sortedByDescending { it.population }
+                val maxPop = (swatchesByPop.firstOrNull()?.population ?: 1).coerceAtLeast(1)
+
+                fun isChromatic(swatch: Palette.Swatch?, minSat: Float = 0.16f): Boolean {
+                    if (swatch == null) return false
+                    val hsl = swatch.hsl
+                    return hsl[1] >= minSat && hsl[2] in 0.10f..0.88f
+                }
+
+                fun isSignificant(swatch: Palette.Swatch?, minFraction: Float = 0.06f): Boolean {
+                    return swatch != null && swatch.population >= (maxPop * minFraction)
+                }
+
+                fun colorRgbDistance(c1: Int, c2: Int): Float {
+                    val dr = ((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF)
+                    val dg = ((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF)
+                    val db = (c1 and 0xFF) - (c2 and 0xFF)
+                    return kotlin.math.sqrt((dr * dr + dg * dg + db * db).toFloat())
+                }
+
+                val dominantSwatch = palette.dominantSwatch
+                val vibrantSwatch = palette.vibrantSwatch
+                val lightVibrantSwatch = palette.lightVibrantSwatch
+                val darkVibrantSwatch = palette.darkVibrantSwatch
+                val mutedSwatch = palette.mutedSwatch
+                val darkMutedSwatch = palette.darkMutedSwatch
+                val lightMutedSwatch = palette.lightMutedSwatch
+
+                // 1. Primary: prefer dominant chromatic area; if background is near-black/gray, pick strongest significant chromatic swatch
+                val primarySwatch = when {
+                    isChromatic(dominantSwatch, minSat = 0.18f) -> dominantSwatch
+                    isChromatic(vibrantSwatch) && isSignificant(vibrantSwatch) -> vibrantSwatch
+                    isChromatic(mutedSwatch) && isSignificant(mutedSwatch) -> mutedSwatch
+                    isChromatic(darkVibrantSwatch) && isSignificant(darkVibrantSwatch) -> darkVibrantSwatch
+                    isChromatic(lightVibrantSwatch) && isSignificant(lightVibrantSwatch) -> lightVibrantSwatch
+                    else -> swatchesByPop.firstOrNull { isChromatic(it) && isSignificant(it, 0.04f) }
+                        ?: swatchesByPop.firstOrNull { isChromatic(it, minSat = 0.10f) }
+                        ?: dominantSwatch
+                        ?: swatchesByPop.firstOrNull()
+                }
+
+                val primaryInt = primarySwatch?.rgb ?: 0xFF3A3D42.toInt()
+                val primaryColor = Color(primaryInt)
+
+                // 2. Secondary: complementary/supporting swatch distinct from primary
+                val secondaryCandidates = listOfNotNull(
+                    mutedSwatch,
+                    darkVibrantSwatch,
+                    darkMutedSwatch,
+                    lightVibrantSwatch,
+                    vibrantSwatch,
+                    lightMutedSwatch
+                ) + swatchesByPop
+                val secondarySwatch = secondaryCandidates.firstOrNull { candidate ->
+                    candidate.rgb != primaryInt &&
+                        isSignificant(candidate, 0.04f) &&
+                        colorRgbDistance(candidate.rgb, primaryInt) >= 42f
+                } ?: secondaryCandidates.firstOrNull { candidate ->
+                    candidate.rgb != primaryInt && colorRgbDistance(candidate.rgb, primaryInt) >= 24f
+                }
+
+                val secondaryColor = if (secondarySwatch != null) {
+                    Color(secondarySwatch.rgb)
+                } else {
+                    val pHsv = rgbToHsv(primaryColor)
+                    Color.hsv(pHsv[0], (pHsv[1] * 0.90f).coerceIn(0f, 1f), (pHsv[2] * 0.72f).coerceIn(0.14f, 0.75f))
+                }
+
+                // 3. Tertiary: highlight / accent tone distinct from primary & secondary
+                val secondaryInt = secondarySwatch?.rgb ?: primaryInt
+                val tertiaryCandidates = listOfNotNull(
+                    lightVibrantSwatch,
+                    vibrantSwatch,
+                    lightMutedSwatch,
+                    darkVibrantSwatch,
+                    mutedSwatch
+                ) + swatchesByPop
+                val tertiarySwatch = tertiaryCandidates.firstOrNull { candidate ->
+                    candidate.rgb != primaryInt &&
+                        candidate.rgb != secondaryInt &&
+                        isSignificant(candidate, 0.03f) &&
+                        colorRgbDistance(candidate.rgb, primaryInt) >= 36f
+                }
+
+                val tertiaryColor = if (tertiarySwatch != null) {
+                    Color(tertiarySwatch.rgb)
+                } else {
+                    val pHsv = rgbToHsv(primaryColor)
+                    Color.hsv(pHsv[0], (pHsv[1] * 0.85f).coerceIn(0f, 1f), kotlin.math.max(pHsv[2], 0.56f))
+                }
+
+                Triple(primaryColor, secondaryColor, tertiaryColor)
+            } finally {
+                if (sampleBitmap != bitmap && !sampleBitmap.isRecycled) {
+                    sampleBitmap.recycle()
+                }
             }
-
-            // Material You tonal swatch extraction
-            val dominantSwatch = palette.dominantSwatch
-            val vibrantSwatch = palette.vibrantSwatch
-            val lightVibrantSwatch = palette.lightVibrantSwatch
-            val darkVibrantSwatch = palette.darkVibrantSwatch
-            val mutedSwatch = palette.mutedSwatch
-            val darkMutedSwatch = palette.darkMutedSwatch
-            val lightMutedSwatch = palette.lightMutedSwatch
-
-            // 1. Dominant / Vibrant Primary
-            val primaryInt = vibrantSwatch?.rgb
-                ?: dominantSwatch?.rgb
-                ?: lightVibrantSwatch?.rgb
-                ?: mutedSwatch?.rgb
-                ?: 0xFF7C3AED.toInt()
-
-            // 2. Secondary Harmonic Tone
-            val secondaryInt = mutedSwatch?.rgb
-                ?: lightVibrantSwatch?.rgb
-                ?: darkVibrantSwatch?.rgb
-                ?: dominantSwatch?.rgb
-                ?: 0xFF4F46E5.toInt()
-
-            // 3. Tertiary Atmospheric Tone
-            val tertiaryInt = darkVibrantSwatch?.rgb
-                ?: darkMutedSwatch?.rgb
-                ?: dominantSwatch?.rgb
-                ?: 0xFF1E1B4B.toInt()
-
-            Triple(
-                Color(primaryInt),
-                Color(secondaryInt),
-                Color(tertiaryInt)
-            )
         } catch (e: Exception) {
             extractThreeColors(bitmap)
         }
@@ -795,8 +1200,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 return Math.sqrt(dr * dr + dg * dg + db * db)
             }
             
-            // Get dominant color
-            val dominantKey = sortedBuckets.firstOrNull()?.key ?: 0x0F172A
+            // Get dominant color (neutral charcoal if image had no opaque pixels)
+            val dominantKey = sortedBuckets.firstOrNull()?.key ?: 0x3A3D42
             val domColor = Color(
                 ((dominantKey shr 16) and 0xFF),
                 ((dominantKey shr 8) and 0xFF),
@@ -804,7 +1209,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             )
             
             // Get secondary color (must be sufficiently distinct from dominant color)
-            var secondaryKey = 0x1E293B
+            var secondaryKey = dominantKey
             for (entry in sortedBuckets.drop(1)) {
                 if (colorDistance(entry.key, dominantKey) > 60.0) {
                     secondaryKey = entry.key
@@ -818,7 +1223,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             )
             
             // Get tertiary color (must be sufficiently distinct from both dominant and secondary)
-            var tertiaryKey = 0x0F172A
+            var tertiaryKey = secondaryKey
             for (entry in sortedBuckets.drop(1)) {
                 if (entry.key != secondaryKey && 
                     colorDistance(entry.key, dominantKey) > 50.0 && 
@@ -827,9 +1232,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     break
                 }
             }
-            if (tertiaryKey == 0x0F172A && sortedBuckets.size > 2) {
-                // Fallback to third most frequent
-                tertiaryKey = sortedBuckets.getOrNull(2)?.key ?: 0x0F172A
+            if (tertiaryKey == secondaryKey && sortedBuckets.size > 2) {
+                tertiaryKey = sortedBuckets.getOrNull(2)?.key ?: secondaryKey
             }
             val tertColor = Color(
                 ((tertiaryKey shr 16) and 0xFF),
@@ -840,37 +1244,76 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             scaled.recycle()
             Triple(domColor, secColor, tertColor)
         } catch (e: Exception) {
-            Triple(Color(0xFF0F172A), Color(0xFF1E293B), Color(0xFF020617))
+            Triple(Color(0xFF3A3D42), Color(0xFF282B30), Color(0xFF52565E))
         }
     }
 
-    private fun fetchLyrics(song: Song) {
-        lyricsJob?.cancel()
-        lyricsJob = viewModelScope.launch {
-            _currentLyrics.value = "Searching lyrics..."
-            _isLyricsSynced.value = false
-            _lrcLines.value = emptyList()
-
-            val lrcUrl = song.lyricsLrcUrl ?: song.lyricsUrl
-            val (lyricsText, isSynced) = repository.getLyrics(song)
-            val parseResult = LrcParser.parse(lyricsText)
-            _currentLyrics.value = parseResult.lyricsText
-            _isLyricsSynced.value = parseResult.isSynced
-            _lrcLines.value = parseResult.lrcLines
-
-            val status = if (parseResult.isSynced) "success" else if (lyricsText.isNotBlank() && lyricsText != "Lyrics unavailable for this online track.") "plain_text" else "failed"
-            val activeLyric = parseResult.lrcLines.firstOrNull()?.text ?: ""
-            Log.d("LyricsSync", "[LYRICS]\nLRC URL: $lrcUrl\nfetch status: $status\nnumber of parsed lines: ${parseResult.lrcLines.size}\ncurrent active lyric: $activeLyric")
-        }
+    private fun fetchLyrics(song: Song, forceRefresh: Boolean = false) {
+        lyricsCoordinator.onActiveSongChanged(song, forceRefresh = forceRefresh)
     }
 
     private fun parseLrc(lrcText: String): List<LrcLine> {
         return LrcParser.parse(lrcText).lrcLines
     }
 
-    // Navigation trigger
+    // Search visibility helpers
+    fun setSearchActive(active: Boolean) {
+        _isSearchActive.value = active
+        if (!active) {
+            searchQuery.value = ""
+        }
+    }
+
+    fun openSearch() {
+        _isSearchActive.value = true
+    }
+
+    fun closeSearch() {
+        _isSearchActive.value = false
+        searchQuery.value = ""
+    }
+
+    fun onAppResumed() {
+        wrappedCoordinator.onAppResumed()
+    }
+
+    fun clearWrappedFromBackStack() {
+        if (navigationBackStack.removeRoute("wrapped_history")) {
+            _currentScreen.value = navigationBackStack.current
+            _backStack.value = navigationBackStack.asList()
+        }
+    }
+
+    // Navigation triggers
     fun setScreen(screen: String) {
-        _currentScreen.value = screen
+        navigateTo(screen)
+    }
+
+    fun navigateTo(screen: String) {
+        if (screen.trim() == "wrapped_history" && !wrappedCoordinator.isWrappedCurrentlyAvailable()) {
+            clearWrappedFromBackStack()
+            return
+        }
+        if (_selectedOnlineArtist.value != null) {
+            _selectedOnlineArtist.value = null
+        }
+        if (navigationBackStack.navigateTo(screen)) {
+            _currentScreen.value = navigationBackStack.current
+            _backStack.value = navigationBackStack.asList()
+        }
+    }
+
+    fun navigateBack(): Boolean {
+        if (_selectedOnlineArtist.value != null) {
+            _selectedOnlineArtist.value = null
+            return true
+        }
+        if (!navigationBackStack.pop()) {
+            return false
+        }
+        _currentScreen.value = navigationBackStack.current
+        _backStack.value = navigationBackStack.asList()
+        return true
     }
 
     // Favorites click
@@ -963,7 +1406,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isRefreshing.value = true
             loadSongs()
-            loadOnlineMusic()
+            loadOnlineMusic(forceRefresh = true)
             loadAdminArtists()
             kotlinx.coroutines.delay(750)
             _isRefreshing.value = false
@@ -1011,6 +1454,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (success) {
                     // Remove memory cache for this artwork path
                     artworkCache.remove(song.path)
+                    missingArtworkCache.remove(song.path)
+                    songColorsCache.remove(song.path)
                     
                     // Refresh full on-disk library
                     refreshSongs()
@@ -1050,8 +1495,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val success = repository.updateSongLrcPath(song.path, lrcPath)
                 if (success) {
-                    // Reload lyrics immediately
-                    fetchLyrics(song)
+                    val active = playbackManager.currentSong.value
+                    if (active != null && (active.path == song.path || (song.id.isNotBlank() && active.id == song.id))) {
+                        fetchLyrics(active, forceRefresh = true)
+                    }
                     onComplete(true)
                 } else {
                     onComplete(false)
@@ -1100,7 +1547,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
                     val success = repository.updateSongLrcPath(song.path, targetFile.absolutePath)
                     if (success) {
-                        fetchLyrics(song)
+                        val active = playbackManager.currentSong.value
+                        if (active != null && (active.path == song.path || (song.id.isNotBlank() && active.id == song.id))) {
+                            fetchLyrics(active, forceRefresh = true)
+                        }
                         onComplete(true)
                     } else {
                         onComplete(false)
@@ -1125,6 +1575,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 val success = repository.deleteSongFile(song.path)
                 if (success) {
                     artworkCache.remove(song.path)
+                    missingArtworkCache.remove(song.path)
+                    songColorsCache.remove(song.path)
                     refreshSongs()
                 }
                 onComplete(success)
@@ -1168,14 +1620,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearLyricsCache(song: Song, onComplete: () -> Unit) {
-        viewModelScope.launch {
-            repository.clearLyricsCache(song.path)
-            val currentPlaying = playbackManager.currentSong.value
-            if (currentPlaying != null && currentPlaying.path == song.path) {
-                fetchLyrics(currentPlaying)
-            }
-            onComplete()
-        }
+        lyricsCoordinator.clearLyricsAndRefresh(song) { playbackManager.currentSong.value }
+        onComplete()
     }
 
     fun loadAdminArtists() {
@@ -1423,6 +1869,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    var preselectedSongForRequest by mutableStateOf<Song?>(null)
+        private set
+
+    fun setSongForRequest(song: Song?) {
+        preselectedSongForRequest = song
+    }
+
+    fun clearSongForRequest() {
+        preselectedSongForRequest = null
+    }
+
     fun resetRequestSubmissionState() {
         _isSubmittingRequest.value = false
         _requestSubmissionSuccess.value = false
@@ -1432,6 +1889,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         songName: String,
         artistName: String,
         message: String,
+        songId: String? = null,
         onResult: (Boolean, String) -> Unit
     ) {
         if (songName.isBlank()) {
@@ -1445,17 +1903,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 val user = currentUser.value
                 val userId = user?.uid
                 val userEmail = user?.email
+                val effectiveSongId = songId ?: preselectedSongForRequest?.id
                 val res = onlineRepository.submitSongRequest(
                     songName = songName.trim(),
                     artistName = artistName.trim(),
                     message = message.trim(),
                     userId = userId,
-                    userEmail = userEmail
+                    userEmail = userEmail,
+                    songId = effectiveSongId
                 )
                 if (res.isSuccess) {
                     _requestSubmissionSuccess.value = true
+                    preselectedSongForRequest = null
                     onResult(true, "Song request submitted")
-                    if (user?.isAdmin == true) {
+                    if (com.example.firebase.FirebaseManager.isAdmin()) {
                         loadAdminSongRequests()
                     }
                 } else {
@@ -1472,6 +1933,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadAdminSongRequests(filterStatus: String? = null, searchQuery: String? = null) {
+        if (!com.example.firebase.FirebaseManager.isAdmin()) {
+            _adminSongRequests.value = emptyList()
+            _isAdminRequestsLoading.value = false
+            return
+        }
         viewModelScope.launch {
             _isAdminRequestsLoading.value = true
             try {
@@ -1534,6 +2000,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadAdminSongs(searchQuery: String? = null) {
+        if (!com.example.firebase.FirebaseManager.isAdmin()) {
+            _adminSongs.value = emptyList()
+            _isAdminLoading.value = false
+            return
+        }
         viewModelScope.launch {
             _isAdminLoading.value = true
             try {
@@ -1615,16 +2086,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
                 AdminMediaHelper.logDiagnostic("FILE_VALIDATED", "Audio file verified on disk (${tempAudioFile.length()} bytes)")
 
-                // Step 2: Upload audio file to Supabase 'music' bucket using stream from file
+                // Step 2: Upload audio file using persistent round-robin distribution (Projects 2, 3, 4, 5)
                 val sanitizedAudioName = AdminMediaHelper.sanitizeStorageFileName(audioFileName, "mp3")
-                AdminMediaHelper.logDiagnostic("AUDIO_UPLOAD_START", "Uploading audio to 'music' bucket as '$sanitizedAudioName'")
+                val audioReservation = UploadRoundRobinRouter.reserveAudioSlot()
+                val audioMediaProject = audioReservation.targetProject
+                AdminMediaHelper.logDiagnostic("AUDIO_UPLOAD_START", "Uploading audio (Slot ${audioReservation.slotIndex}, Seq ${audioReservation.sequenceNumber}) to 'music' bucket on ${audioMediaProject.name} as '$sanitizedAudioName'")
 
                 withContext(Dispatchers.Main) {
                     _adminUploadState.value = AdminUploadState(
                         status = UploadStep.UPLOADING_AUDIO,
                         isUploading = true,
                         progress = 0.20f,
-                        currentStep = "Uploading MP3 to Supabase 'music/' bucket..."
+                        currentStep = "Uploading MP3 to ${audioMediaProject.name} ('music/' bucket)..."
                     )
                 }
 
@@ -1632,12 +2105,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     bucket = "music",
                     path = sanitizedAudioName,
                     file = tempAudioFile,
-                    mimeType = "audio/mpeg"
+                    mimeType = "audio/mpeg",
+                    targetProject = audioMediaProject
                 )
 
                 if (audioUploadRes.isFailure) {
-                    val err = audioUploadRes.exceptionOrNull()?.message ?: "Audio upload failed."
-                    AdminMediaHelper.logDiagnostic("UPLOAD_ERROR", "Audio upload failed: $err")
+                    val ex = audioUploadRes.exceptionOrNull()
+                    val err = ex?.message ?: "Audio upload failed."
+                    UploadRoundRobinRouter.reportFailure(audioReservation, ex)
+                    AdminMediaHelper.logDiagnostic("UPLOAD_ERROR", "Audio upload failed on ${audioMediaProject.name}: $err")
                     withContext(Dispatchers.Main) {
                         _adminUploadState.value = AdminUploadState(
                             status = UploadStep.ERROR,
@@ -1652,6 +2128,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 val publicAudioUrl = audioUploadRes.getOrNull()
                 if (publicAudioUrl.isNullOrBlank()) {
                     val err = "Supabase returned an empty public URL for uploaded audio."
+                    UploadRoundRobinRouter.reportFailure(audioReservation, Exception(err))
                     AdminMediaHelper.logDiagnostic("UPLOAD_ERROR", err)
                     withContext(Dispatchers.Main) {
                         _adminUploadState.value = AdminUploadState(
@@ -1664,21 +2141,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                // Advance round-robin counter upon confirmed successful upload
+                UploadRoundRobinRouter.commitSuccess(audioReservation)
+
                 AdminMediaHelper.logDiagnostic("AUDIO_UPLOAD_SUCCESS", "Public audio URL generated: $publicAudioUrl")
 
-                // Step 3: Optional Cover Art Upload
+                // Step 3: Optional Cover Art Upload using independent Round Robin distribution
                 var publicCoverUrl: String? = null
                 if (coverUri != null) {
+                    val coverReservation = UploadRoundRobinRouter.reserveCoverSlot()
+                    val coverMediaProject = coverReservation.targetProject
                     withContext(Dispatchers.Main) {
                         _adminUploadState.value = AdminUploadState(
                             status = UploadStep.UPLOADING_COVER,
                             isUploading = true,
                             progress = 0.50f,
-                            currentStep = "Uploading album cover to Supabase 'covers/' bucket..."
+                            currentStep = "Uploading album cover (Slot ${coverReservation.slotIndex}) to ${coverMediaProject.name} ('covers/' bucket)..."
                         )
                     }
 
-                    AdminMediaHelper.logDiagnostic("COVER_UPLOAD_START", "Preparing cover upload for URI: $coverUri")
+                    AdminMediaHelper.logDiagnostic("COVER_UPLOAD_START", "Preparing cover upload for URI: $coverUri on ${coverMediaProject.name} (Slot ${coverReservation.slotIndex}, Seq ${coverReservation.sequenceNumber})")
                     tempCoverFile = AdminMediaHelper.copyUriToTempFile(context, coverUri, "cover", "jpg")
                     if (tempCoverFile != null && tempCoverFile.exists() && tempCoverFile.length() > 0L) {
                         val sanitizedCoverName = AdminMediaHelper.sanitizeStorageFileName(coverFileName ?: "cover.jpg", "jpg")
@@ -1687,31 +2169,38 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             bucket = "covers",
                             path = sanitizedCoverName,
                             file = tempCoverFile,
-                            mimeType = coverMime
+                            mimeType = coverMime,
+                            targetProject = coverMediaProject
                         )
                         if (coverRes.isSuccess && !coverRes.getOrNull().isNullOrBlank()) {
                             publicCoverUrl = coverRes.getOrNull()
+                            UploadRoundRobinRouter.commitSuccess(coverReservation)
                             AdminMediaHelper.logDiagnostic("COVER_UPLOAD_SUCCESS", "Cover uploaded: $publicCoverUrl")
                         } else {
                             val coverErr = coverRes.exceptionOrNull()?.message ?: "Cover upload unsuccessful"
+                            UploadRoundRobinRouter.reportFailure(coverReservation, coverRes.exceptionOrNull())
                             AdminMediaHelper.logDiagnostic("UPLOAD_ERROR", "Optional cover upload skipped: $coverErr")
                         }
+                    } else {
+                        UploadRoundRobinRouter.reportFailure(coverReservation, Exception("Failed to copy cover temp file"))
                     }
                 }
 
-                // Step 4: Optional Lyrics Upload
+                // Step 4: Optional Lyrics Upload using independent Round Robin distribution
                 var publicLyricsUrl: String? = null
                 if (lyricsUri != null) {
+                    val lyricsReservation = UploadRoundRobinRouter.reserveLyricsSlot()
+                    val lyricsMediaProject = lyricsReservation.targetProject
                     withContext(Dispatchers.Main) {
                         _adminUploadState.value = AdminUploadState(
                             status = UploadStep.UPLOADING_LYRICS,
                             isUploading = true,
                             progress = 0.70f,
-                            currentStep = "Uploading synced lyrics to Supabase 'lyrics/' bucket..."
+                            currentStep = "Uploading synced lyrics (Slot ${lyricsReservation.slotIndex}) to ${lyricsMediaProject.name} ('lyrics/' bucket)..."
                         )
                     }
 
-                    AdminMediaHelper.logDiagnostic("LYRICS_UPLOAD_START", "Preparing lyrics upload for URI: $lyricsUri")
+                    AdminMediaHelper.logDiagnostic("LYRICS_UPLOAD_START", "Preparing lyrics upload for URI: $lyricsUri on ${lyricsMediaProject.name} (Slot ${lyricsReservation.slotIndex}, Seq ${lyricsReservation.sequenceNumber})")
                     tempLyricsFile = AdminMediaHelper.copyUriToTempFile(context, lyricsUri, "lyrics", "lrc")
                     if (tempLyricsFile != null && tempLyricsFile.exists() && tempLyricsFile.length() > 0L) {
                         val sanitizedLrcName = AdminMediaHelper.sanitizeStorageFileName(lyricsFileName ?: "lyrics.lrc", "lrc")
@@ -1719,15 +2208,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             bucket = "lyrics",
                             path = sanitizedLrcName,
                             file = tempLyricsFile,
-                            mimeType = "text/plain"
+                            mimeType = "text/plain",
+                            targetProject = lyricsMediaProject
                         )
                         if (lyricsRes.isSuccess && !lyricsRes.getOrNull().isNullOrBlank()) {
                             publicLyricsUrl = lyricsRes.getOrNull()
+                            UploadRoundRobinRouter.commitSuccess(lyricsReservation)
                             AdminMediaHelper.logDiagnostic("LYRICS_UPLOAD_SUCCESS", "Lyrics uploaded: $publicLyricsUrl")
                         } else {
                             val lyricsErr = lyricsRes.exceptionOrNull()?.message ?: "Lyrics upload unsuccessful"
+                            UploadRoundRobinRouter.reportFailure(lyricsReservation, lyricsRes.exceptionOrNull())
                             AdminMediaHelper.logDiagnostic("UPLOAD_ERROR", "Optional lyrics upload skipped: $lyricsErr")
                         }
+                    } else {
+                        UploadRoundRobinRouter.reportFailure(lyricsReservation, Exception("Failed to copy lyrics temp file"))
                     }
                 }
 
@@ -1769,9 +2263,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     metadataMap["description"] = description.trim()
                 }
 
+                Log.i("GlassMusicPublish", "Publishing uploaded song '${title.trim()}' by '$cleanArtist' (is_published=true)")
                 val insertRes = onlineRepository.insertSong(metadataMap)
                 if (insertRes.isFailure) {
                     val err = insertRes.exceptionOrNull()?.message ?: "Database insert failed"
+                    Log.e("GlassMusicPublish", "Song publish insert failed for '${title.trim()}': $err")
                     AdminMediaHelper.logDiagnostic("UPLOAD_ERROR", "Database insert failed: $err")
                     withContext(Dispatchers.Main) {
                         _adminUploadState.value = AdminUploadState(
@@ -1785,6 +2281,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val songId = insertRes.getOrNull()?.ifBlank { null } ?: java.util.UUID.randomUUID().toString()
+                Log.i("GlassMusicPublish", "Song published successfully into public.songs: songId=$songId, title='${title.trim()}' (server trigger expected to enqueue new_song notification)")
                 AdminMediaHelper.logDiagnostic("DATABASE_INSERT_SUCCESS", "Song created successfully with ID: $songId")
 
                 val insertedSong = Song(
@@ -1877,14 +2374,343 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             if (description != null) {
                 updates["description"] = description.trim()
             }
+            Log.i("GlassMusicPublish", "Updating song metadata: songId=$songId, isPublished=$isPublished")
             val res = onlineRepository.updateSong(songId, updates)
             if (res.isSuccess) {
+                Log.i("GlassMusicPublish", "Updated song metadata succeeded: songId=$songId, isPublished=$isPublished")
                 loadAdminSongs()
                 loadOnlineMusic()
                 loadAllOnlinePublishedSongs(force = true)
                 onResult(true, "Metadata updated.")
             } else {
-                onResult(false, res.exceptionOrNull()?.message ?: "Update failed.")
+                val err = res.exceptionOrNull()?.message ?: "Update failed."
+                Log.e("GlassMusicPublish", "Updated song metadata failed: songId=$songId, error=$err")
+                onResult(false, err)
+            }
+        }
+    }
+
+    fun updateAdminSongMediaAndMetadata(
+        songId: String,
+        title: String,
+        artist: String,
+        album: String,
+        genre: String,
+        description: String?,
+        isPublished: Boolean,
+        artistId: String? = null,
+        newCoverUri: android.net.Uri? = null,
+        removeCover: Boolean = false,
+        newLyricsUri: android.net.Uri? = null,
+        lyricsText: String? = null,
+        removeLyrics: Boolean = false,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val context = getApplication<android.app.Application>().applicationContext
+            val updates = mutableMapOf<String, Any?>(
+                "title" to title.trim(),
+                "artist" to artist.trim(),
+                "album" to album.trim(),
+                "genre" to genre.trim(),
+                "is_published" to isPublished
+            )
+            val cleanArtistId = if (!artistId.isNullOrBlank() && onlineRepository.isValidUuid(artistId)) {
+                artistId.trim()
+            } else {
+                null
+            }
+            updates["artist_id"] = cleanArtistId
+            if (description != null) {
+                updates["description"] = description.trim()
+            }
+
+            // Handle Cover Art
+            if (removeCover) {
+                updates["cover_url"] = null
+            } else if (newCoverUri != null) {
+                try {
+                    val coverBytes = AdminMediaHelper.openStreamSafely(context, newCoverUri)?.use { it.readBytes() }
+                    if (coverBytes != null && coverBytes.isNotEmpty()) {
+                        val coverFileName = AdminMediaHelper.getFileName(context, newCoverUri)
+                        val coverExt = coverFileName.substringAfterLast(".", "jpg")
+                        val sanitizedCoverName = AdminMediaHelper.sanitizeStorageFileName("${title}_cover", coverExt)
+                        val mime = AdminMediaHelper.getMimeType(context, newCoverUri) ?: "image/jpeg"
+                        val uploadRes = onlineRepository.uploadStorageFile("covers", sanitizedCoverName, coverBytes, mime, routingKey = sanitizedCoverName)
+                        if (uploadRes.isSuccess) {
+                            val coverUrl = uploadRes.getOrNull()
+                            if (!coverUrl.isNullOrBlank()) {
+                                updates["cover_url"] = coverUrl
+                            }
+                        } else {
+                            onResult(false, "Failed to upload cover: ${uploadRes.exceptionOrNull()?.message}")
+                            return@launch
+                        }
+                    }
+                } catch (t: Throwable) {
+                    onResult(false, "Cover upload error: ${t.message}")
+                    return@launch
+                }
+            }
+
+            // Handle Lyrics
+            if (removeLyrics) {
+                updates["lyrics_url"] = null
+                updates["lyrics_lrc_url"] = null
+            } else if (!lyricsText.isNullOrBlank()) {
+                try {
+                    val lyricsBytes = lyricsText.toByteArray(Charsets.UTF_8)
+                    val sanitizedName = AdminMediaHelper.sanitizeStorageFileName("${title}_lyrics", "lrc")
+                    val uploadRes = onlineRepository.uploadStorageFile("lyrics", sanitizedName, lyricsBytes, "text/plain", routingKey = sanitizedName)
+                    if (uploadRes.isSuccess) {
+                        val url = uploadRes.getOrNull()
+                        if (!url.isNullOrBlank()) {
+                            updates["lyrics_url"] = url
+                            updates["lyrics_lrc_url"] = url
+                        }
+                    } else {
+                        onResult(false, "Failed to upload lyrics: ${uploadRes.exceptionOrNull()?.message}")
+                        return@launch
+                    }
+                } catch (t: Throwable) {
+                    onResult(false, "Lyrics upload error: ${t.message}")
+                    return@launch
+                }
+            } else if (newLyricsUri != null) {
+                try {
+                    val lyricsBytes = AdminMediaHelper.openStreamSafely(context, newLyricsUri)?.use { it.readBytes() }
+                    if (lyricsBytes != null && lyricsBytes.isNotEmpty()) {
+                        val lyricsFileName = AdminMediaHelper.getFileName(context, newLyricsUri)
+                        val ext = lyricsFileName.substringAfterLast(".", "lrc")
+                        val sanitizedName = AdminMediaHelper.sanitizeStorageFileName("${title}_lyrics", ext)
+                        val mime = AdminMediaHelper.getMimeType(context, newLyricsUri) ?: "text/plain"
+                        val uploadRes = onlineRepository.uploadStorageFile("lyrics", sanitizedName, lyricsBytes, mime, routingKey = sanitizedName)
+                        if (uploadRes.isSuccess) {
+                            val url = uploadRes.getOrNull()
+                            if (!url.isNullOrBlank()) {
+                                updates["lyrics_url"] = url
+                                updates["lyrics_lrc_url"] = url
+                            }
+                        } else {
+                            onResult(false, "Failed to upload lyrics: ${uploadRes.exceptionOrNull()?.message}")
+                            return@launch
+                        }
+                    }
+                } catch (t: Throwable) {
+                    onResult(false, "Lyrics file upload error: ${t.message}")
+                    return@launch
+                }
+            }
+
+            Log.i("GlassMusicPublish", "Updating song media/metadata: songId=$songId, isPublished=$isPublished")
+            val res = onlineRepository.updateSong(songId, updates)
+            if (res.isSuccess) {
+                Log.i("GlassMusicPublish", "Updated song media/metadata succeeded: songId=$songId, isPublished=$isPublished")
+                if (removeLyrics || !lyricsText.isNullOrBlank() || newLyricsUri != null) {
+                    repository.clearLyricsCache(songId)
+                }
+                loadAdminSongs()
+                loadOnlineMusic()
+                loadAllOnlinePublishedSongs(force = true)
+                onResult(true, "Song media and metadata updated successfully.")
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "Update failed."
+                Log.e("GlassMusicPublish", "Updated song media/metadata failed: songId=$songId, error=$err")
+                onResult(false, err)
+            }
+        }
+    }
+
+    /**
+     * Dedicated post-upload Cover Artwork updater.
+     * Allows adding, replacing, or removing cover art without re-uploading audio.
+     */
+    fun updateSongCover(
+        song: Song,
+        newCoverUri: android.net.Uri?,
+        removeCover: Boolean,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val context = getApplication<android.app.Application>().applicationContext
+            val updates = mutableMapOf<String, Any?>()
+            var newCoverUrl: String? = null
+
+            if (removeCover) {
+                updates["cover_url"] = null
+            } else if (newCoverUri != null) {
+                try {
+                    val coverBytes = AdminMediaHelper.openStreamSafely(context, newCoverUri)?.use { it.readBytes() }
+                    if (coverBytes == null || coverBytes.isEmpty()) {
+                        onResult(false, "Could not read cover image file data")
+                        return@launch
+                    }
+                    val coverFileName = AdminMediaHelper.getFileName(context, newCoverUri)
+                    val coverExt = coverFileName.substringAfterLast(".", "jpg")
+                    val sanitizedCoverName = AdminMediaHelper.sanitizeStorageFileName("${song.title}_cover", coverExt)
+                    val mime = AdminMediaHelper.getMimeType(context, newCoverUri) ?: "image/jpeg"
+                    val uploadRes = onlineRepository.uploadStorageFile("covers", sanitizedCoverName, coverBytes, mime, routingKey = sanitizedCoverName)
+                    if (uploadRes.isSuccess) {
+                        val url = uploadRes.getOrNull()
+                        if (!url.isNullOrBlank()) {
+                            newCoverUrl = url
+                            updates["cover_url"] = url
+                        } else {
+                            onResult(false, "Upload succeeded but returned empty URL")
+                            return@launch
+                        }
+                    } else {
+                        onResult(false, "Failed to upload cover: ${uploadRes.exceptionOrNull()?.message}")
+                        return@launch
+                    }
+                } catch (t: Throwable) {
+                    onResult(false, "Cover upload error: ${t.message}")
+                    return@launch
+                }
+            } else {
+                onResult(false, "No changes to cover artwork")
+                return@launch
+            }
+
+            val res = onlineRepository.updateSong(song.id, updates)
+            if (res.isSuccess) {
+                val updatedSong = song.copy(
+                    artworkUri = if (removeCover) null else newCoverUrl
+                )
+                withContext(Dispatchers.Main) {
+                    playbackManager.updateSongInQueue(updatedSong)
+                }
+                loadAdminSongs()
+                loadOnlineMusic()
+                loadAllOnlinePublishedSongs(force = true)
+                onResult(true, if (removeCover) "Cover removed successfully" else "Cover updated successfully")
+            } else {
+                onResult(false, res.exceptionOrNull()?.message ?: "Database update failed")
+            }
+        }
+    }
+
+    /**
+     * Dedicated post-upload Lyrics updater.
+     * Allows adding, editing, replacing, or removing lyrics/synced LRC independently of audio.
+     */
+    fun updateSongLyrics(
+        song: Song,
+        newLyricsUri: android.net.Uri?,
+        lyricsText: String?,
+        removeLyrics: Boolean,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val context = getApplication<android.app.Application>().applicationContext
+            val updates = mutableMapOf<String, Any?>()
+            var newLyricsUrl: String? = null
+
+            if (removeLyrics) {
+                updates["lyrics_url"] = null
+                updates["lyrics_lrc_url"] = null
+            } else if (!lyricsText.isNullOrBlank()) {
+                try {
+                    val lyricsBytes = lyricsText.toByteArray(Charsets.UTF_8)
+                    val sanitizedName = AdminMediaHelper.sanitizeStorageFileName("${song.title}_lyrics", "lrc")
+                    val uploadRes = onlineRepository.uploadStorageFile("lyrics", sanitizedName, lyricsBytes, "text/plain", routingKey = sanitizedName)
+                    if (uploadRes.isSuccess) {
+                        val url = uploadRes.getOrNull()
+                        if (!url.isNullOrBlank()) {
+                            newLyricsUrl = url
+                            updates["lyrics_url"] = url
+                            updates["lyrics_lrc_url"] = url
+                        } else {
+                            onResult(false, "Upload succeeded but returned empty URL")
+                            return@launch
+                        }
+                    } else {
+                        onResult(false, "Failed to upload lyrics: ${uploadRes.exceptionOrNull()?.message}")
+                        return@launch
+                    }
+                } catch (t: Throwable) {
+                    onResult(false, "Lyrics upload error: ${t.message}")
+                    return@launch
+                }
+            } else if (newLyricsUri != null) {
+                try {
+                    val lyricsBytes = AdminMediaHelper.openStreamSafely(context, newLyricsUri)?.use { it.readBytes() }
+                    if (lyricsBytes == null || lyricsBytes.isEmpty()) {
+                        onResult(false, "Could not read lyrics file data")
+                        return@launch
+                    }
+                    val lyricsFileName = AdminMediaHelper.getFileName(context, newLyricsUri)
+                    val ext = lyricsFileName.substringAfterLast(".", "lrc")
+                    val sanitizedName = AdminMediaHelper.sanitizeStorageFileName("${song.title}_lyrics", ext)
+                    val mime = AdminMediaHelper.getMimeType(context, newLyricsUri) ?: "text/plain"
+                    val uploadRes = onlineRepository.uploadStorageFile("lyrics", sanitizedName, lyricsBytes, mime, routingKey = sanitizedName)
+                    if (uploadRes.isSuccess) {
+                        val url = uploadRes.getOrNull()
+                        if (!url.isNullOrBlank()) {
+                            newLyricsUrl = url
+                            updates["lyrics_url"] = url
+                            updates["lyrics_lrc_url"] = url
+                        } else {
+                            onResult(false, "Upload succeeded but returned empty URL")
+                            return@launch
+                        }
+                    } else {
+                        onResult(false, "Failed to upload lyrics file: ${uploadRes.exceptionOrNull()?.message}")
+                        return@launch
+                    }
+                } catch (t: Throwable) {
+                    onResult(false, "Lyrics file upload error: ${t.message}")
+                    return@launch
+                }
+            } else {
+                onResult(false, "No changes to lyrics")
+                return@launch
+            }
+
+            val res = onlineRepository.updateSong(song.id, updates)
+            if (res.isSuccess) {
+                // Invalidate Room offline lyrics cache for this song path
+                repository.clearLyricsCache(song.path)
+                repository.clearLyricsCache(song.id)
+
+                val updatedSong = song.copy(
+                    lyricsUrl = if (removeLyrics) null else newLyricsUrl,
+                    lyricsLrcUrl = if (removeLyrics) null else newLyricsUrl
+                )
+                withContext(Dispatchers.Main) {
+                    playbackManager.updateSongInQueue(updatedSong)
+                    val currentPlaying = playbackManager.currentSong.value
+                    if (currentPlaying?.id == song.id || currentPlaying?.path == song.path) {
+                        fetchLyrics(updatedSong, forceRefresh = true)
+                    }
+                }
+
+                loadAdminSongs()
+                loadOnlineMusic()
+                loadAllOnlinePublishedSongs(force = true)
+                onResult(true, if (removeLyrics) "Lyrics removed successfully" else "Lyrics updated successfully")
+            } else {
+                onResult(false, res.exceptionOrNull()?.message ?: "Database update failed")
+            }
+        }
+    }
+
+    /**
+     * Asynchronously loads raw lyrics text from Supabase storage for the admin editor.
+     */
+    fun fetchLyricsTextForEditor(song: Song, onLoaded: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val rawLrc = song.lyricsLrcUrl ?: song.lyricsUrl
+            if (rawLrc.isNullOrBlank() || rawLrc.equals("null", ignoreCase = true)) {
+                withContext(Dispatchers.Main) { onLoaded("") }
+                return@launch
+            }
+            val lrcUrl = if (!rawLrc.startsWith("http://") && !rawLrc.startsWith("https://")) {
+                SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_4, "lyrics", rawLrc.trimStart('/').removePrefix("lyrics/"))
+            } else rawLrc
+            val fetched = SupabaseApiClient.sharedInstance.fetchUrlText(lrcUrl)
+            withContext(Dispatchers.Main) {
+                onLoaded(fetched ?: "")
             }
         }
     }
@@ -1892,15 +2718,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun togglePublishSong(song: Song, onResult: (Boolean, String) -> Unit) {
         viewModelScope.launch {
             val newStatus = !song.isPublished
+            Log.i("GlassMusicPublish", "Toggling publish status: songId=${song.id}, title='${song.title}', from=${song.isPublished} to=$newStatus")
             val res = onlineRepository.updateSong(song.id, mapOf("is_published" to newStatus))
             if (res.isSuccess) {
+                Log.i("GlassMusicPublish", "Publish toggle succeeded: songId=${song.id}, isPublished=$newStatus")
                 loadAdminSongs()
                 loadOnlineMusic()
                 loadAllOnlinePublishedSongs(force = true)
                 val statusText = if (newStatus) "published" else "unpublished (draft)"
                 onResult(true, "Song $statusText.")
             } else {
-                onResult(false, res.exceptionOrNull()?.message ?: "Failed to update publication status.")
+                val err = res.exceptionOrNull()?.message ?: "Failed to update publication status."
+                Log.e("GlassMusicPublish", "Publish toggle failed: songId=${song.id}, error=$err")
+                onResult(false, err)
             }
         }
     }
@@ -1908,11 +2738,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteAdminSong(song: Song, deleteStorageFiles: Boolean = true, onResult: (Boolean, String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                // Safely remove song from active playback queue
+                withContext(Dispatchers.Main) {
+                    playbackManager.removeSongFromQueue(song.path)
+                    playbackManager.removeSongFromQueue(song.id)
+                }
+
                 // Delete from DB first
                 val dbRes = onlineRepository.deleteSong(song.id)
                 if (dbRes.isFailure) {
                     val err = dbRes.exceptionOrNull()?.message ?: "Failed to delete song record from database."
-                    onResult(false, err)
+                    withContext(Dispatchers.Main) {
+                        onResult(false, err)
+                    }
                     return@launch
                 }
 
@@ -1933,10 +2771,61 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 loadAdminSongs()
                 loadOnlineMusic()
                 loadAllOnlinePublishedSongs(force = true)
-                onResult(true, "Song and media files deleted.")
+                withContext(Dispatchers.Main) {
+                    onResult(true, "Song and media files deleted.")
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error during song deletion: ${e.message}", e)
-                onResult(false, e.message ?: "Deletion error")
+                withContext(Dispatchers.Main) {
+                    onResult(false, e.message ?: "Deletion error")
+                }
+            }
+        }
+    }
+
+    fun deleteMultipleAdminSongs(songsToDelete: List<Song>, deleteStorageFiles: Boolean = true, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var successCount = 0
+            var failCount = 0
+
+            // Safely remove songs from active playback queue
+            withContext(Dispatchers.Main) {
+                for (song in songsToDelete) {
+                    playbackManager.removeSongFromQueue(song.path)
+                    playbackManager.removeSongFromQueue(song.id)
+                }
+            }
+
+            for (song in songsToDelete) {
+                try {
+                    val dbRes = onlineRepository.deleteSong(song.id)
+                    if (dbRes.isSuccess) {
+                        if (deleteStorageFiles) {
+                            song.audioUrl?.let { onlineRepository.deleteStorageFile("music", it) }
+                            song.artworkUri?.let { onlineRepository.deleteStorageFile("covers", it) }
+                            val lyrics = song.lyricsLrcUrl ?: song.lyricsUrl
+                            lyrics?.let { onlineRepository.deleteStorageFile("lyrics", it) }
+                        }
+                        successCount++
+                    } else {
+                        failCount++
+                    }
+                } catch (e: Exception) {
+                    failCount++
+                    Log.e(TAG, "Error deleting song ${song.title}: ${e.message}")
+                }
+            }
+
+            loadAdminSongs()
+            loadOnlineMusic()
+            loadAllOnlinePublishedSongs(force = true)
+
+            withContext(Dispatchers.Main) {
+                if (failCount == 0) {
+                    onResult(true, "Successfully deleted $successCount selected song(s).")
+                } else {
+                    onResult(successCount > 0, "Deleted $successCount, failed $failCount song(s).")
+                }
             }
         }
     }
@@ -2021,11 +2910,52 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val songs = if (playlist.songs.isNotEmpty()) {
                 playlist.songs
             } else {
-                communityRepository.fetchPlaylistSongs(playlist.id)
+                communityRepository.fetchPlaylistSongs(playlist.id, _allOnlinePublishedSongs.value)
             }
             if (songs.isNotEmpty()) {
+                playbackManager.setPlaybackOriginContext("playlist", playlist.id, playlist.name)
                 playbackManager.setQueue(songs, startIndex.coerceIn(0, songs.size - 1), autoPlay = true)
                 com.example.firebase.FirebaseManager.logEvent("play_community_playlist", mapOf("playlist_id" to playlist.id, "title" to playlist.name))
+            }
+        }
+    }
+
+    fun updateCommunityPlaylist(
+        playlistId: String,
+        name: String,
+        description: String?,
+        coverUrl: String?,
+        songs: List<Song>,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isCommunityLoading.value = true
+            val result = communityRepository.updatePublicPlaylist(playlistId, name, description, coverUrl, songs)
+            _isCommunityLoading.value = false
+            if (result.isSuccess) {
+                loadCommunityPlaylists()
+                onResult(true, "Playlist updated!")
+            } else {
+                onResult(false, result.exceptionOrNull()?.message ?: "Failed to update playlist")
+            }
+        }
+    }
+
+    fun saveCommunityPlaylistToLocal(playlist: PublicPlaylist, songs: List<Song>, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            val resolvedSongs = if (songs.isNotEmpty()) songs else communityRepository.fetchPlaylistSongs(playlist.id, _allOnlinePublishedSongs.value)
+            if (resolvedSongs.isEmpty()) {
+                onResult(false, "No playable tracks found in playlist")
+                return@launch
+            }
+            val newPlaylistId = repository.createPlaylist(playlist.name, playlist.coverUrl)
+            if (newPlaylistId > 0) {
+                resolvedSongs.forEach { song ->
+                    repository.addSongToPlaylist(newPlaylistId, song, allowDuplicate = false)
+                }
+                onResult(true, "Saved '${playlist.name}' to My Playlists!")
+            } else {
+                onResult(false, "Failed to save playlist to local storage")
             }
         }
     }
@@ -2123,43 +3053,71 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     // --- Song Download ---
     private val _downloadStates = kotlinx.coroutines.flow.MutableStateFlow<Map<String, DownloadState>>(emptyMap())
     val downloadStates: kotlinx.coroutines.flow.StateFlow<Map<String, DownloadState>> = _downloadStates.asStateFlow()
+    private val activeDownloadKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     private fun getSongDownloadKey(song: Song): String {
-        return song.audioUrl?.takeIf { it.isNotBlank() } ?: "${song.title}_${song.artist}_${song.id}"
+        return DownloadIdentity.buildDownloadKey(song)
+    }
+
+    private fun findExistingDownloadedFile(song: Song, key: String): File? {
+        repository.downloadRegistry.getExistingFileForKey(key)?.let { return it }
+
+        // Check existing local song list using metadata + registry ownership (never title-only)
+        val localMatch = _allSongs.value.firstOrNull { localSong ->
+            if (localSong.isOnline) return@firstOrNull false
+            val ownerKey = repository.downloadRegistry.findKeyForPath(localSong.path)
+            if (ownerKey != null && ownerKey != key) return@firstOrNull false
+            DownloadIdentity.matchesSongMetadata(localSong, song)
+        }
+        if (localMatch != null && !localMatch.path.startsWith("content://")) {
+            val file = File(localMatch.path)
+            if (file.exists() && file.isFile && file.length() > 0L) {
+                return file
+            }
+        }
+
+        // Legacy fallback check in app download directory by exact deterministic base filename only
+        val musicDir = getApplication<Application>().getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC)
+        if (musicDir != null && musicDir.exists()) {
+            val expectedBase = DownloadIdentity.buildBaseFileName(song)
+            val audioExts = setOf("mp3", "m4a", "flac", "wav", "aac", "ogg")
+            val legacyMatch = musicDir.listFiles()?.firstOrNull { f ->
+                if (!f.isFile || f.length() <= 0L) return@firstOrNull false
+                if (f.extension.lowercase() !in audioExts) return@firstOrNull false
+                val ownerKey = repository.downloadRegistry.findKeyForPath(f.absolutePath)
+                if (ownerKey != null && ownerKey != key) return@firstOrNull false
+                f.nameWithoutExtension.equals(expectedBase, ignoreCase = true)
+            }
+            if (legacyMatch != null) return legacyMatch
+        }
+        return null
     }
 
     fun isSongDownloaded(song: Song): Boolean {
         val key = getSongDownloadKey(song)
-        if (_downloadStates.value[key] is DownloadState.Downloaded) return true
-
-        // Check if matching song already exists in local songs list
-        val localMatches = _allSongs.value.any { localSong ->
+        if (_downloadStates.value[key] is DownloadState.Downloaded) {
+            return true
+        }
+        if (repository.downloadRegistry.hasKeyRegistered(key)) {
+            return true
+        }
+        return _allSongs.value.any { localSong ->
             !localSong.isOnline &&
-            localSong.title.trim().equals(song.title.trim(), ignoreCase = true) &&
-            (localSong.artist.trim().equals(song.artist.trim(), ignoreCase = true) || song.artist.isBlank() || localSong.artist.isBlank())
+                (repository.downloadRegistry.findKeyForPath(localSong.path) == key ||
+                    DownloadIdentity.matchesSongMetadata(localSong, song))
         }
-        if (localMatches) return true
-
-        // Check if physical file exists in musicDir
-        val musicDir = getApplication<Application>().getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC)
-        if (musicDir != null && musicDir.exists()) {
-            val sanitizedTitle = song.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
-            val files = musicDir.listFiles()
-            if (files != null && sanitizedTitle.isNotBlank()) {
-                val fileExists = files.any { f ->
-                    f.isFile && f.length() > 0 && f.nameWithoutExtension.contains(sanitizedTitle, ignoreCase = true)
-                }
-                if (fileExists) return true
-            }
-        }
-        return false
     }
 
     fun getDownloadState(song: Song): DownloadState {
         val key = getSongDownloadKey(song)
+        if (activeDownloadKeys.contains(key)) {
+            return _downloadStates.value[key] ?: DownloadState.Downloading(0f)
+        }
         val state = _downloadStates.value[key]
         if (state != null && state !is DownloadState.Idle) {
-            return state
+            if (state !is DownloadState.Downloaded || isSongDownloaded(song)) {
+                return state
+            }
         }
         if (isSongDownloaded(song)) {
             return DownloadState.Downloaded
@@ -2169,24 +3127,74 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadSong(song: Song, onResult: (Boolean, String) -> Unit) {
         val key = getSongDownloadKey(song)
-        if (isSongDownloaded(song)) {
-            _downloadStates.value = _downloadStates.value + (key to DownloadState.Downloaded)
-            onResult(true, "Song is already downloaded")
+
+        // Synchronously prevent duplicate/concurrent download launches on rapid button taps
+        if (!activeDownloadKeys.add(key)) {
+            onResult(true, "Download already in progress")
             return
         }
 
         viewModelScope.launch {
+            var tempPartFile: File? = null
             try {
-                _downloadStates.value = _downloadStates.value + (key to DownloadState.Downloading(0f))
+                val existingFile = withContext(Dispatchers.IO) {
+                    findExistingDownloadedFile(song, key)
+                }
+                if (existingFile != null) {
+                    _downloadStates.update { it + (key to DownloadState.Downloaded) }
+                    val canonicalPath = LocalSongDeduplicator.canonicalizePath(existingFile.absolutePath)
+                    val localSong = song.copy(
+                        path = canonicalPath,
+                        sourceType = SongSourceType.LOCAL,
+                        id = canonicalPath
+                    )
+                    repository.addDownloadedSong(localSong, key)
+                    onResult(true, "Song is already downloaded")
+                    return@launch
+                }
+
+                _downloadStates.update { it + (key to DownloadState.Downloading(0f)) }
                 val rawUrl = if (!song.audioUrl.isNullOrBlank()) song.audioUrl else AudioSourceResolver.resolveOnlineAudioUrl(song)
                 if (rawUrl.isNullOrBlank()) {
-                    _downloadStates.value = _downloadStates.value + (key to DownloadState.Error("Audio URL unavailable"))
+                    _downloadStates.update { it + (key to DownloadState.Error("Audio URL unavailable")) }
                     onResult(false, "Audio URL is unavailable for this song.")
                     return@launch
                 }
                 val sanitizedUrl = AudioSourceResolver.sanitizeAudioUrl(rawUrl)
 
-                withContext(Dispatchers.IO) {
+                val completedFile = withContext(Dispatchers.IO) {
+                    // Re-check inside IO in case another path finished first
+                    findExistingDownloadedFile(song, key)?.let { alreadyDone ->
+                        return@withContext alreadyDone
+                    }
+
+                    val rawExt = sanitizedUrl.substringBefore("?").substringAfterLast('.', "").lowercase()
+                    val validExt = if (rawExt in setOf("mp3", "m4a", "flac", "wav", "aac", "ogg")) rawExt else "mp3"
+
+                    val musicDir = getApplication<Application>().getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC)
+                        ?: File(getApplication<Application>().filesDir, "music")
+                    if (!musicDir.exists()) {
+                        musicDir.mkdirs()
+                    }
+
+                    val targetFile = repository.downloadRegistry.resolveTargetFile(
+                        musicDir = musicDir,
+                        song = song,
+                        downloadKey = key,
+                        ext = validExt
+                    )
+                    if (targetFile.exists() && targetFile.length() > 0L &&
+                        repository.downloadRegistry.findKeyForPath(targetFile.absolutePath) == key
+                    ) {
+                        return@withContext targetFile
+                    }
+
+                    val partFile = File(musicDir, "${targetFile.name}.${DownloadIdentity.shortKeyHash(key)}.part")
+                    tempPartFile = partFile
+                    if (partFile.exists()) {
+                        partFile.delete()
+                    }
+
                     val url = java.net.URL(sanitizedUrl)
                     val connection = (url.openConnection() as java.net.HttpURLConnection).apply {
                         connectTimeout = 15000
@@ -2196,94 +3204,74 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         connect()
                     }
 
-                    if (connection.responseCode !in 200..299) {
-                        throw java.io.IOException("HTTP error ${connection.responseCode}: ${connection.responseMessage}")
-                    }
-
-                    val totalBytes = connection.contentLengthLong
-                    val rawExt = sanitizedUrl.substringBefore("?").substringAfterLast('.', "").lowercase()
-                    val validExt = if (listOf("mp3", "m4a", "flac", "wav", "aac", "ogg").contains(rawExt)) rawExt else "mp3"
-                    val sanitizedTitle = song.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
-                    val sanitizedArtist = song.artist.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
-                    val baseName = if (sanitizedTitle.isNotBlank()) {
-                        if (sanitizedArtist.isNotBlank()) "${sanitizedTitle} - ${sanitizedArtist}" else sanitizedTitle
-                    } else {
-                        "song_${System.currentTimeMillis()}"
-                    }
-
-                    val musicDir = getApplication<Application>().getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC)
-                        ?: File(getApplication<Application>().filesDir, "music")
-                    if (!musicDir.exists()) {
-                        musicDir.mkdirs()
-                    }
-
-                    var targetFile = File(musicDir, "$baseName.$validExt")
-                    var counter = 1
-                    while (targetFile.exists()) {
-                        targetFile = File(musicDir, "$baseName ($counter).$validExt")
-                        counter++
-                    }
-
-                    connection.inputStream.use { input ->
-                        java.io.FileOutputStream(targetFile).use { output ->
-                            val buffer = ByteArray(8192)
-                            var bytesReadTotal = 0L
-                            var bytesRead: Int
-                            while (input.read(buffer).also { bytesRead = it } != -1) {
-                                output.write(buffer, 0, bytesRead)
-                                bytesReadTotal += bytesRead
-                                if (totalBytes > 0) {
-                                    val progress = (bytesReadTotal.toFloat() / totalBytes).coerceIn(0f, 1f)
-                                    _downloadStates.value = _downloadStates.value + (key to DownloadState.Downloading(progress))
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-
                     try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            val values = android.content.ContentValues().apply {
-                                put(MediaStore.Audio.Media.DISPLAY_NAME, targetFile.name)
-                                put(MediaStore.Audio.Media.TITLE, song.title)
-                                put(MediaStore.Audio.Media.ARTIST, song.artist)
-                                put(MediaStore.Audio.Media.ALBUM, song.album)
-                                put(MediaStore.Audio.Media.MIME_TYPE, if (validExt == "mp3") "audio/mpeg" else "audio/$validExt")
-                                put(MediaStore.Audio.Media.RELATIVE_PATH, android.os.Environment.DIRECTORY_MUSIC + "/GlassMusic")
-                                put(MediaStore.Audio.Media.IS_PENDING, 1)
-                            }
-                            val uri = getApplication<Application>().contentResolver.insert(
-                                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values
-                            )
-                            if (uri != null) {
-                                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
-                                    java.io.FileInputStream(targetFile).use { fis ->
-                                        fis.copyTo(os)
+                        if (connection.responseCode !in 200..299) {
+                            throw java.io.IOException("HTTP error ${connection.responseCode}: ${connection.responseMessage}")
+                        }
+
+                        val totalBytes = connection.contentLengthLong
+                        var bytesReadTotal = 0L
+                        var lastReportedPct = -1
+                        var lastUpdateMs = 0L
+                        connection.inputStream.use { input ->
+                            java.io.FileOutputStream(partFile).use { output ->
+                                val buffer = ByteArray(8192)
+                                var bytesRead: Int
+                                while (input.read(buffer).also { bytesRead = it } != -1) {
+                                    output.write(buffer, 0, bytesRead)
+                                    bytesReadTotal += bytesRead
+                                    if (totalBytes > 0) {
+                                        val progress = (bytesReadTotal.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                        val pct = (progress * 100).toInt()
+                                        val nowMs = System.currentTimeMillis()
+                                        if (pct > lastReportedPct && (nowMs - lastUpdateMs >= 80L || pct == 100)) {
+                                            lastReportedPct = pct
+                                            lastUpdateMs = nowMs
+                                            _downloadStates.update { it + (key to DownloadState.Downloading(progress)) }
+                                        }
                                     }
                                 }
-                                values.clear()
-                                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
-                                getApplication<Application>().contentResolver.update(uri, values, null, null)
+                                output.flush()
                             }
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Optional MediaStore sync: ${e.message}")
+                        if (bytesReadTotal <= 0L) {
+                            throw java.io.IOException("Downloaded audio file was empty")
+                        }
+                    } finally {
+                        connection.disconnect()
                     }
 
-                    val localSong = song.copy(
-                        path = targetFile.absolutePath,
-                        sourceType = SongSourceType.LOCAL,
-                        id = targetFile.absolutePath
-                    )
-                    repository.addDownloadedSong(localSong)
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.inputStream().use { input ->
+                            java.io.FileOutputStream(targetFile).use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                        partFile.delete()
+                    }
+                    tempPartFile = null
+                    targetFile
                 }
 
-                _downloadStates.value = _downloadStates.value + (key to DownloadState.Downloaded)
+                val canonicalPath = LocalSongDeduplicator.canonicalizePath(completedFile.absolutePath)
+                val localSong = song.copy(
+                    path = canonicalPath,
+                    sourceType = SongSourceType.LOCAL,
+                    id = canonicalPath
+                )
+                repository.addDownloadedSong(localSong, key)
+
+                _downloadStates.update { it + (key to DownloadState.Downloaded) }
                 onResult(true, "Downloaded successfully")
             } catch (e: Exception) {
+                try {
+                    tempPartFile?.takeIf { it.exists() }?.delete()
+                } catch (_: Throwable) {}
                 Log.e(TAG, "Failed to download song: ${e.message}", e)
-                _downloadStates.value = _downloadStates.value + (key to DownloadState.Error(e.message ?: "Download failed"))
+                _downloadStates.update { it + (key to DownloadState.Error(e.message ?: "Download failed")) }
                 onResult(false, "Download failed: ${e.message ?: "Network error"}")
+            } finally {
+                activeDownloadKeys.remove(key)
             }
         }
     }
@@ -2312,6 +3300,7 @@ sealed class PermissionRequest {
     data class SafFolder(val uri: android.net.Uri?) : PermissionRequest()
 }
 
+@Immutable
 data class LrcLine(
     val timestampMs: Long,
     val text: String

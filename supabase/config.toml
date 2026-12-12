@@ -1,0 +1,8 @@
+[functions.notify-new-song]
+verify_jwt = false
+
+[functions.song]
+verify_jwt = false
+
+[functions.wrapped-api]
+verify_jwt = false

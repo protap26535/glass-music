@@ -26,6 +26,8 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,6 +43,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.Song
 import com.example.ui.MusicViewModel.SongsSourceView
 
@@ -59,12 +62,8 @@ fun SongsScreen(
     onMoreClick: (Song) -> Unit,
     bottomPadding: Dp = 110.dp
 ) {
-    val sourceView by viewModel.songsSourceView.collectAsState()
-
-    // Back Navigation Handler: Return to home
-    BackHandler(enabled = true) {
-        viewModel.setScreen("home")
-    }
+    val sourceView by viewModel.songsSourceView.collectAsStateWithLifecycle()
+    val tabSaveableStateHolder = rememberSaveableStateHolder()
 
     Column(
         modifier = Modifier
@@ -99,22 +98,24 @@ fun SongsScreen(
             label = "songs_source_content_transition",
             modifier = Modifier.weight(1f)
         ) { currentSource ->
-            when (currentSource) {
-                SongsSourceView.LOCAL -> {
-                    LocalMusicLibraryView(
-                        viewModel = viewModel,
-                        onSongSelected = onSongSelected,
-                        onMoreClick = onMoreClick,
-                        bottomPadding = bottomPadding
-                    )
-                }
-                SongsSourceView.ONLINE -> {
-                    OnlineMusicLibraryView(
-                        viewModel = viewModel,
-                        onSongSelected = onSongSelected,
-                        onMoreClick = onMoreClick,
-                        bottomPadding = bottomPadding
-                    )
+            tabSaveableStateHolder.SaveableStateProvider(key = currentSource.name) {
+                when (currentSource) {
+                    SongsSourceView.LOCAL -> {
+                        LocalMusicLibraryView(
+                            viewModel = viewModel,
+                            onSongSelected = onSongSelected,
+                            onMoreClick = onMoreClick,
+                            bottomPadding = bottomPadding
+                        )
+                    }
+                    SongsSourceView.ONLINE -> {
+                        OnlineMusicLibraryView(
+                            viewModel = viewModel,
+                            onSongSelected = onSongSelected,
+                            onMoreClick = onMoreClick,
+                            bottomPadding = bottomPadding
+                        )
+                    }
                 }
             }
         }
@@ -256,10 +257,11 @@ fun LocalMusicLibraryView(
     bottomPadding: Dp = 110.dp
 ) {
     val context = LocalContext.current
-    val songs by viewModel.allSongs.collectAsState()
-    val isRefreshing by viewModel.isRefreshing.collectAsState()
-    val globalSearchQuery by viewModel.searchQuery.collectAsState()
-    var isSortAlphabetical by remember { mutableStateOf(false) }
+    val songs by viewModel.allSongs.collectAsStateWithLifecycle()
+    val favoritePaths by viewModel.favoritePaths.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val globalSearchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    var isSortAlphabetical by rememberSaveable { mutableStateOf(true) }
 
     // SAF Folder Picker Launcher
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -295,8 +297,8 @@ fun LocalMusicLibraryView(
                 it.genre.contains(globalSearchQuery, ignoreCase = true)
             }
         }
-        if (isSortAlphabetical) {
-            list.sortedBy { it.title.lowercase() }
+        if (isSortAlphabetical && list.size > 1) {
+            list.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { (it.title ?: "").trim() })
         } else {
             list
         }
@@ -417,14 +419,17 @@ fun LocalMusicLibraryView(
                 // --- Song List Items ---
                 itemsIndexed(
                     items = filteredSongs,
-                    key = { _, song -> if (song.id.isNotBlank()) song.id else song.path }
+                    key = { _, song -> if (song.id.isNotBlank()) song.id else song.path },
+                    contentType = { _, _ -> "song_item" }
                 ) { index, song ->
                     SongListItem(
                         song = song,
                         index = index,
                         viewModel = viewModel,
+                        isFavorite = song.path in favoritePaths,
                         modifier = Modifier,
                         onClick = {
+                            viewModel.playbackManager.setPlaybackOriginContext("library")
                             viewModel.playbackManager.setQueue(filteredSongs, index)
                             onSongSelected()
                         },
@@ -447,13 +452,14 @@ fun OnlineMusicLibraryView(
     onMoreClick: (Song) -> Unit,
     bottomPadding: Dp = 110.dp
 ) {
-    val onlineSongs by viewModel.allOnlinePublishedSongs.collectAsState()
-    val filteredOnlineSongs by viewModel.onlineLibraryFilteredSongs.collectAsState()
-    val isLoading by viewModel.isOnlineLibraryLoading.collectAsState()
-    val errorMsg by viewModel.onlineLibraryError.collectAsState()
-    val globalSearchQuery by viewModel.searchQuery.collectAsState()
+    val onlineSongs by viewModel.allOnlinePublishedSongs.collectAsStateWithLifecycle()
+    val filteredOnlineSongs by viewModel.onlineLibraryFilteredSongs.collectAsStateWithLifecycle()
+    val favoritePaths by viewModel.favoritePaths.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isOnlineLibraryLoading.collectAsStateWithLifecycle()
+    val errorMsg by viewModel.onlineLibraryError.collectAsStateWithLifecycle()
+    val globalSearchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
 
-    var selectedGenre by remember { mutableStateOf("All") }
+    var selectedGenre by rememberSaveable { mutableStateOf("All") }
     val genres = remember {
         listOf("All", "Electronic", "Ambient", "Pop", "Rock", "Acoustic", "Hip-Hop", "R&B", "Jazz")
     }
@@ -466,7 +472,9 @@ fun OnlineMusicLibraryView(
 
     // Sync global search with online published library
     LaunchedEffect(globalSearchQuery) {
-        viewModel.searchOnlinePublishedLibrary(globalSearchQuery)
+        if (globalSearchQuery.isNotBlank() || filteredOnlineSongs.size != onlineSongs.size) {
+            viewModel.searchOnlinePublishedLibrary(globalSearchQuery)
+        }
     }
 
     val displaySongs = remember(filteredOnlineSongs, onlineSongs, selectedGenre, globalSearchQuery) {
@@ -491,8 +499,11 @@ fun OnlineMusicLibraryView(
                 it.genre.equals(selectedGenre, ignoreCase = true) || it.genre.contains(selectedGenre, ignoreCase = true)
             }
         }
-        android.util.Log.d("ONLINE_ROOT", "[ONLINE_ROOT] UI_RESULT=${result.size}")
-        result
+        if (result.size > 1) {
+            result.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { (it.title ?: "").trim() })
+        } else {
+            result
+        }
     }
 
     LiquidGlassPullToRefresh(
@@ -629,14 +640,17 @@ fun OnlineMusicLibraryView(
                 // --- Online Song List Items ---
                 itemsIndexed(
                     items = displaySongs,
-                    key = { _, song -> if (song.id.isNotBlank()) song.id else song.path }
+                    key = { _, song -> if (song.id.isNotBlank()) song.id else song.path },
+                    contentType = { _, _ -> "song_item" }
                 ) { index, song ->
                     SongListItem(
                         song = song,
                         index = index,
                         viewModel = viewModel,
+                        isFavorite = song.path in favoritePaths,
                         modifier = Modifier,
                         onClick = {
+                            viewModel.playbackManager.setPlaybackOriginContext("library")
                             viewModel.playbackManager.setQueue(displaySongs, index)
                             onSongSelected()
                         },

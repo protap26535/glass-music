@@ -1,5 +1,6 @@
 package com.example.data
 
+import androidx.compose.runtime.Immutable
 import java.io.Serializable
 
 enum class SongSourceType {
@@ -7,6 +8,7 @@ enum class SongSourceType {
     ONLINE
 }
 
+@Immutable
 data class Song(
     val path: String,
     val title: String,
@@ -25,7 +27,8 @@ data class Song(
     val isFeatured: Boolean = false,
     val isPublished: Boolean = true,
     val description: String? = null,
-    val artistId: String? = null
+    val artistId: String? = null,
+    val albumId: String? = null
 ) : Serializable {
     val durationSeconds: Long
         get() = duration / 1000

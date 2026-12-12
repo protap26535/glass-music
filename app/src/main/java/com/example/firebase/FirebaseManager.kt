@@ -46,6 +46,12 @@ object FirebaseManager {
     private const val TAG = "FirebaseManager"
     const val WEB_CLIENT_ID = "133799431921-okqrraoqpiqrpe5u6i1j9lkjh1kpiev5.apps.googleusercontent.com"
     const val ADMIN_EMAIL = "protapbarmon865@gmail.com"
+    val ADMIN_EMAILS = listOf("protapbarmon865@gmail.com", "b98072997@gmail.com")
+
+    fun isAdminEmail(email: String?): Boolean {
+        if (email.isNullOrBlank()) return false
+        return ADMIN_EMAILS.any { it.equals(email, ignoreCase = true) }
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -86,11 +92,16 @@ object FirebaseManager {
                 auth = fbAuth
                 // Immediately publish persistent authenticated session if available
                 fbAuth.currentUser?.let { user ->
+                    Log.d("AUTH", "[SESSION] Restored persistent auth session: uid=${user.uid}, email=${user.email}")
                     refreshUserWithClaims(user)
-                    Log.i(TAG, "Restored persistent Firebase auth session: ${user.email ?: user.uid}")
                 }
                 fbAuth.addAuthStateListener { updatedAuth ->
                     val user = updatedAuth.currentUser
+                    if (user != null) {
+                        Log.d("AUTH", "[SESSION] Auth state changed: user detected (uid=${user.uid})")
+                    } else {
+                        Log.d("AUTH", "[SESSION] Auth state changed: user signed out")
+                    }
                     refreshUserWithClaims(user)
                 }
                 fbAuth.addIdTokenListener(FirebaseAuth.IdTokenListener { tokenAuth ->
@@ -116,11 +127,30 @@ object FirebaseManager {
                 Log.w(TAG, "App Check initialization skipped: ${e.message}")
             }
 
-            // Configure FCM: disable auto-init and do not auto-subscribe at launch to prevent hard failures in test/emulator environments
+            // Configure FCM: enable auto-init & automatic topic sync when Play Services is available
             try {
-                FirebaseMessaging.getInstance().isAutoInitEnabled = false
+                val app = FirebaseApp.getInstance()
+                val gmsStatus = try {
+                    com.google.android.gms.common.GoogleApiAvailability.getInstance()
+                        .isGooglePlayServicesAvailable(context)
+                } catch (_: Throwable) {
+                    -1
+                }
+                val messaging = FirebaseMessaging.getInstance()
+                Log.i(
+                    "GlassMusicFCM",
+                    "Firebase init check: projectId=${app.options.projectId}, applicationId=${context.packageName}, gmsStatus=$gmsStatus"
+                )
+                if (gmsStatus == com.google.android.gms.common.ConnectionResult.SUCCESS) {
+                    messaging.isAutoInitEnabled = true
+                    Log.i("GlassMusicFCM", "FCM auto-init enabled; scheduling token fetch and topic sync")
+                    AdminNotificationManager.subscribeToUpdatesTopic(context)
+                } else {
+                    messaging.isAutoInitEnabled = false
+                    Log.w("GlassMusicFCM", "Google Play Services not ready (status=$gmsStatus); deferred FCM auto-init until Play Services becomes available")
+                }
             } catch (e: Throwable) {
-                Log.w(TAG, "FCM auto-init setup skipped: ${e.message}")
+                Log.w("GlassMusicFCM", "FCM auto-init setup skipped: ${e.message}")
             }
 
             isInitialized = true
@@ -132,7 +162,7 @@ object FirebaseManager {
     }
 
     private fun FirebaseUser.toInitialAppUser(): AppUser {
-        val isFixedAdmin = email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+        val isFixedAdmin = isAdminEmail(email)
         return AppUser(
             uid = uid,
             email = email,
@@ -151,7 +181,7 @@ object FirebaseManager {
             _currentUser.value = null
             return
         }
-        val isFixedAdmin = fbUser.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+        val isFixedAdmin = isAdminEmail(fbUser.email)
         val initialUser = fbUser.toInitialAppUser()
         _currentUser.value = initialUser
 
@@ -189,14 +219,14 @@ object FirebaseManager {
 
     fun isAdmin(): Boolean {
         val user = _currentUser.value ?: return false
-        return user.isAdmin && user.email.equals(ADMIN_EMAIL, ignoreCase = true)
+        return user.isAdmin && isAdminEmail(user.email)
     }
 
     suspend fun verifyAdminAuthorization(): Result<String> {
         val fbUser = auth?.currentUser
             ?: return Result.failure(SecurityException("Admin access required: No active authenticated session."))
         val email = fbUser.email
-        if (email == null || !email.equals(ADMIN_EMAIL, ignoreCase = true)) {
+        if (email == null || !isAdminEmail(email)) {
             return Result.failure(SecurityException("Admin access required: User '$email' is not authorized as administrator."))
         }
         return try {
@@ -210,6 +240,25 @@ object FirebaseManager {
             recordException(e)
             Result.failure(SecurityException("Admin authorization verification failed: ${e.message}", e))
         }
+    }
+
+    /**
+     * Retrieves the Firebase ID token for the currently authenticated user (listener or admin).
+     * Used to securely authenticate storage operations and API requests.
+     */
+    suspend fun getCurrentUserIdToken(forceRefresh: Boolean = false): String? {
+        val fbUser = auth?.currentUser ?: return null
+        return try {
+            val tokenResult = fbUser.getIdToken(forceRefresh).await()
+            tokenResult.token
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to retrieve current user Firebase ID token: ${e.message}")
+            null
+        }
+    }
+
+    fun getCurrentUserUid(): String? {
+        return auth?.currentUser?.uid ?: _currentUser.value?.uid
     }
 
     fun clearAuthError() {
@@ -230,6 +279,7 @@ object FirebaseManager {
                 throw IllegalArgumentException("Password must be at least 6 characters.")
             }
 
+            Log.d("AUTH", "[EMAIL_SIGN_IN] Sign up request started")
             val result = authInstance.createUserWithEmailAndPassword(cleanEmail, cleanPass).await()
             val user = result.user ?: throw IllegalStateException("Failed to create user account.")
 
@@ -250,9 +300,12 @@ object FirebaseManager {
             _currentUser.value = appUser
             refreshUserWithClaims(user)
             logEvent("sign_up", mapOf("method" to "email"))
+            Log.d("AUTH", "[EMAIL_SIGN_IN] Sign up authentication success: uid=${user.uid}")
+            Log.d("AUTH", "[SESSION] Session initialized for new user: uid=${user.uid}")
             Result.success(appUser)
         } catch (e: Throwable) {
             val userFriendlyMsg = parseAuthException(e)
+            Log.e("AUTH", "[EMAIL_SIGN_IN] Sign up authentication failed: $userFriendlyMsg", e)
             _authError.value = userFriendlyMsg
             recordException(e)
             Result.failure(Exception(userFriendlyMsg))
@@ -271,15 +324,19 @@ object FirebaseManager {
                 throw IllegalArgumentException("Please enter your password.")
             }
 
+            Log.d("AUTH", "[EMAIL_SIGN_IN] Email sign-in request started")
             val result = authInstance.signInWithEmailAndPassword(cleanEmail, cleanPass).await()
             val user = result.user ?: throw IllegalStateException("Failed to sign in.")
             val appUser = user.toInitialAppUser()
             _currentUser.value = appUser
             refreshUserWithClaims(user)
             logEvent("login", mapOf("method" to "email"))
+            Log.d("AUTH", "[EMAIL_SIGN_IN] Email sign-in authentication success: uid=${user.uid}")
+            Log.d("AUTH", "[SESSION] Session detected & updated: uid=${user.uid}")
             Result.success(appUser)
         } catch (e: Throwable) {
             val userFriendlyMsg = parseAuthException(e)
+            Log.e("AUTH", "[EMAIL_SIGN_IN] Email sign-in authentication failed: $userFriendlyMsg", e)
             _authError.value = userFriendlyMsg
             recordException(e)
             Result.failure(Exception(userFriendlyMsg))
@@ -289,21 +346,19 @@ object FirebaseManager {
     suspend fun signInWithCredential(credential: com.google.firebase.auth.AuthCredential): Result<AppUser> {
         return try {
             val authInstance = auth ?: throw IllegalStateException("Firebase Auth not initialized")
-            Log.d("GoogleAuth", "[GOOGLE_AUTH] Session creation started")
+            Log.d("AUTH", "[GOOGLE_SIGN_IN] Firebase session creation started with credential")
             val result = authInstance.signInWithCredential(credential).await()
             val user = result.user ?: throw IllegalStateException("Google Sign-In failed - no Firebase user returned.")
             val appUser = user.toInitialAppUser()
             _currentUser.value = appUser
             refreshUserWithClaims(user)
             logEvent("login", mapOf("method" to "google"))
-            Log.d("GoogleAuth", "[GOOGLE_AUTH] Authentication success")
-            Log.d("GoogleAuth", "[GOOGLE_AUTH] Session active (uidAvailable=${user.uid.isNotBlank()})")
+            Log.d("AUTH", "[GOOGLE_SIGN_IN] Google authentication success: uid=${user.uid}")
+            Log.d("AUTH", "[SESSION] Google session active & user detected: uid=${user.uid}")
             Result.success(appUser)
         } catch (e: Throwable) {
             val userFriendlyMsg = parseAuthException(e)
-            Log.e("GoogleAuth", "[GOOGLE_AUTH] Authentication failed")
-            Log.e("GoogleAuth", "[GOOGLE_AUTH] Error type = ${e.javaClass.simpleName}")
-            Log.e("GoogleAuth", "[GOOGLE_AUTH] Error message = $userFriendlyMsg")
+            Log.e("AUTH", "[GOOGLE_SIGN_IN] Google authentication failed: $userFriendlyMsg", e)
             _authError.value = userFriendlyMsg
             recordException(e)
             Result.failure(Exception(userFriendlyMsg))
@@ -312,14 +367,12 @@ object FirebaseManager {
 
     suspend fun signInWithGoogleIdToken(idToken: String): Result<AppUser> {
         return try {
-            Log.d("GoogleAuth", "[GOOGLE_AUTH] Creating GoogleAuthProvider credential from ID token")
+            Log.d("AUTH", "[GOOGLE_SIGN_IN] Creating GoogleAuthProvider credential from received ID token")
             val credential = GoogleAuthProvider.getCredential(idToken, null)
             signInWithCredential(credential)
         } catch (e: Throwable) {
             val userFriendlyMsg = parseAuthException(e)
-            Log.e("GoogleAuth", "[GOOGLE_AUTH] Authentication failed")
-            Log.e("GoogleAuth", "[GOOGLE_AUTH] Error type = ${e.javaClass.simpleName}")
-            Log.e("GoogleAuth", "[GOOGLE_AUTH] Error message = $userFriendlyMsg")
+            Log.e("AUTH", "[GOOGLE_SIGN_IN] Google authentication failed: $userFriendlyMsg", e)
             _authError.value = userFriendlyMsg
             recordException(e)
             Result.failure(Exception(userFriendlyMsg))
@@ -394,11 +447,14 @@ object FirebaseManager {
 
     fun signOut() {
         try {
+            Log.d("AUTH", "[SESSION] Sign out initiated")
             auth?.signOut()
             _currentUser.value = null
+            _authError.value = null
             logEvent("logout")
+            Log.d("AUTH", "[SESSION] Sign out completed successfully")
         } catch (e: Throwable) {
-            Log.e(TAG, "Error signing out: ${e.message}")
+            Log.e("AUTH", "[SESSION] Error signing out: ${e.message}", e)
         }
     }
 

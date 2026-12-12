@@ -3,23 +3,96 @@ package com.example.data
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class OnlineMusicRepository(
     private val context: Context,
-    private val apiClient: SupabaseApiClient = SupabaseApiClient()
+    private val apiClient: SupabaseApiClient = SupabaseApiClient.sharedInstance
 ) {
     private val TAG = "OnlineMusicRepository"
+    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val recommender by lazy { OnlineSongRecommender(context) }
     private val songCachePrefs by lazy {
         context.getSharedPreferences("online_song_cache_store", Context.MODE_PRIVATE)
     }
 
+    private val catalogMutex = Mutex()
+    @Volatile
+    private var inFlightCatalogFetch: Deferred<Result<List<Song>>>? = null
+    @Volatile
+    private var memoryCatalogSongs: List<Song>? = null
+    @Volatile
+    private var memoryCatalogTimestampMs: Long = 0L
+    @Volatile
+    private var memoryCatalogLimit: Int = 0
+    @Volatile
+    private var lastSavedCatalogSignature: Int = 0
+
+    private val artistsMutex = Mutex()
+    @Volatile
+    private var inFlightArtistsFetch: Deferred<List<OnlineArtist>>? = null
+    @Volatile
+    private var memoryArtists: List<OnlineArtist>? = null
+    @Volatile
+    private var memoryArtistsTimestampMs: Long = 0L
+
+    fun invalidateCatalogCache() {
+        memoryCatalogSongs = null
+        memoryCatalogTimestampMs = 0L
+        memoryArtists = null
+        memoryArtistsTimestampMs = 0L
+    }
+
+    suspend fun fetchSongById(songId: String): Result<Song?> = withContext(Dispatchers.IO) {
+        val cleanId = songId.trim()
+        if (cleanId.isBlank()) return@withContext Result.success(null)
+
+        val memHit = memoryCatalogSongs?.firstOrNull { it.id == cleanId && it.isPublished }
+        if (memHit != null) {
+            Log.d("GlassMusicBackend", "fetchSongById($cleanId): memory cache hit")
+            return@withContext Result.success(memHit)
+        }
+
+        val remoteRes = apiClient.fetchSongById(cleanId)
+        if (remoteRes.isSuccess) {
+            val found = remoteRes.getOrNull()
+            Log.d(
+                "GlassMusicBackend",
+                "fetchSongById($cleanId): authoritative remote result (found=${found != null}, published=${found?.isPublished})"
+            )
+            return@withContext Result.success(found)
+        }
+
+        val offlineCached = getCachedPublishedSongs().firstOrNull { it.id == cleanId && it.isPublished }
+        if (offlineCached != null) {
+            Log.d("GlassMusicBackend", "fetchSongById($cleanId): resolved from offline cache fallback")
+            return@withContext Result.success(offlineCached)
+        }
+        remoteRes
+    }
+
+    private fun computeCatalogSignature(songs: List<Song>): Int {
+        var hash = songs.size
+        for (s in songs) {
+            hash = 31 * hash + s.id.hashCode()
+            hash = 31 * hash + s.title.hashCode()
+            hash = 31 * hash + (s.artworkUri?.hashCode() ?: 0)
+            hash = 31 * hash + (s.audioUrl?.hashCode() ?: 0)
+        }
+        return hash
+    }
+
     private fun saveCachedPublishedSongs(songs: List<Song>) {
         if (songs.isEmpty()) return
+        val signature = computeCatalogSignature(songs)
+        if (signature == lastSavedCatalogSignature) return
         try {
             val array = org.json.JSONArray()
             songs.forEach { s ->
@@ -40,9 +113,11 @@ class OnlineMusicRepository(
                 obj.put("isPublished", s.isPublished)
                 obj.put("description", s.description ?: "")
                 obj.put("artistId", s.artistId ?: "")
+                obj.put("albumId", s.albumId ?: "")
                 array.put(obj)
             }
             songCachePrefs.edit().putString("cached_published_songs", array.toString()).apply()
+            lastSavedCatalogSignature = signature
         } catch (e: Exception) {
             Log.w(TAG, "saveCachedPublishedSongs failed: ${e.message}")
         }
@@ -73,7 +148,8 @@ class OnlineMusicRepository(
                         isFeatured = obj.optBoolean("isFeatured", false),
                         isPublished = obj.optBoolean("isPublished", true),
                         description = obj.optString("description").ifBlank { null },
-                        artistId = obj.optString("artistId").ifBlank { null }
+                        artistId = obj.optString("artistId").ifBlank { null },
+                        albumId = obj.optString("albumId").ifBlank { null }
                     )
                 )
             }
@@ -195,23 +271,58 @@ class OnlineMusicRepository(
         }
     }
 
-    suspend fun getAllPublishedSongs(limit: Int = 300): Result<List<Song>> = withContext(Dispatchers.IO) {
-        if (SupabaseConfig.isConfigured()) {
-            val result = apiClient.fetchPublishedSongs(limit = limit)
-            val count = result.getOrNull()?.size ?: -1
-            Log.d("ONLINE_ROOT", "[ONLINE_ROOT] REPOSITORY_RESULT=$count")
-            if (result.isSuccess) {
-                val songs = result.getOrNull() ?: emptyList()
-                if (songs.isNotEmpty()) {
-                    saveCachedPublishedSongs(songs)
-                }
-                return@withContext Result.success(songs)
-            }
-            return@withContext result
+    suspend fun getAllPublishedSongs(
+        limit: Int = 300,
+        forceRefresh: Boolean = false
+    ): Result<List<Song>> = withContext(Dispatchers.IO) {
+        if (!SupabaseConfig.isConfigured()) {
+            val cached = getCachedPublishedSongs()
+            Log.d("ONLINE_ROOT", "[ONLINE_ROOT] REPOSITORY_RESULT=${cached.size} (cached fallback)")
+            return@withContext Result.success(cached)
         }
-        val cached = getCachedPublishedSongs()
-        Log.d("ONLINE_ROOT", "[ONLINE_ROOT] REPOSITORY_RESULT=${cached.size} (cached fallback)")
-        Result.success(cached)
+
+        val now = System.currentTimeMillis()
+        val memSongs = memoryCatalogSongs
+        if (!forceRefresh && memSongs != null && limit <= memoryCatalogLimit && (now - memoryCatalogTimestampMs) < 20_000L) {
+            return@withContext Result.success(memSongs)
+        }
+
+        val deferred = catalogMutex.withLock {
+            val existing = inFlightCatalogFetch
+            if (!forceRefresh && existing != null && existing.isActive) {
+                existing
+            } else {
+                val created = repositoryScope.async {
+                    val result = apiClient.fetchPublishedSongs(limit = limit)
+                    val count = result.getOrNull()?.size ?: -1
+                    Log.d("ONLINE_ROOT", "[ONLINE_ROOT] REPOSITORY_RESULT=$count")
+                    if (result.isSuccess) {
+                        val songs = result.getOrNull() ?: emptyList()
+                        memoryCatalogSongs = songs
+                        memoryCatalogTimestampMs = System.currentTimeMillis()
+                        memoryCatalogLimit = limit
+                        if (songs.isNotEmpty()) {
+                            saveCachedPublishedSongs(songs)
+                        }
+                        Result.success(songs)
+                    } else {
+                        result
+                    }
+                }
+                inFlightCatalogFetch = created
+                created
+            }
+        }
+
+        try {
+            deferred.await()
+        } finally {
+            catalogMutex.withLock {
+                if (inFlightCatalogFetch === deferred) {
+                    inFlightCatalogFetch = null
+                }
+            }
+        }
     }
 
     suspend fun getSongsByGenre(
@@ -252,25 +363,50 @@ class OnlineMusicRepository(
     }
 
     suspend fun getFeaturedArtists(): List<OnlineArtist> = withContext(Dispatchers.IO) {
-        if (SupabaseConfig.isConfigured()) {
-            val result = apiClient.fetchFeaturedArtists()
-            if (result.isSuccess && result.getOrNull()?.isNotEmpty() == true) {
-                return@withContext result.getOrNull()!!
-            }
-            // Fallback to getArtists()
-            return@withContext getArtists()
-        }
-        emptyList()
+        val allArtists = getArtists()
+        val featured = allArtists.filter { it.isFeatured }
+        if (featured.isNotEmpty()) featured else allArtists
     }
 
-    suspend fun getArtists(): List<OnlineArtist> = withContext(Dispatchers.IO) {
-        if (SupabaseConfig.isConfigured()) {
-            val result = apiClient.fetchArtists()
-            if (result.isSuccess) {
-                return@withContext result.getOrNull() ?: emptyList()
+    suspend fun getArtists(forceRefresh: Boolean = false): List<OnlineArtist> = withContext(Dispatchers.IO) {
+        if (!SupabaseConfig.isConfigured()) return@withContext emptyList()
+
+        val now = System.currentTimeMillis()
+        val cached = memoryArtists
+        if (!forceRefresh && cached != null && (now - memoryArtistsTimestampMs) < 20_000L) {
+            return@withContext cached
+        }
+
+        val deferred = artistsMutex.withLock {
+            val existing = inFlightArtistsFetch
+            if (!forceRefresh && existing != null && existing.isActive) {
+                existing
+            } else {
+                val created = repositoryScope.async {
+                    val result = apiClient.fetchArtists()
+                    if (result.isSuccess) {
+                        val list = result.getOrNull() ?: emptyList()
+                        memoryArtists = list
+                        memoryArtistsTimestampMs = System.currentTimeMillis()
+                        list
+                    } else {
+                        memoryArtists ?: emptyList()
+                    }
+                }
+                inFlightArtistsFetch = created
+                created
             }
         }
-        emptyList()
+
+        try {
+            deferred.await()
+        } finally {
+            artistsMutex.withLock {
+                if (inFlightArtistsFetch === deferred) {
+                    inFlightArtistsFetch = null
+                }
+            }
+        }
     }
 
     fun isValidUuid(str: String?): Boolean = apiClient.isValidUuid(str)
@@ -284,7 +420,9 @@ class OnlineMusicRepository(
     ): Result<OnlineArtist> = withContext(Dispatchers.IO) {
         val authCheck = verifyAdminAccess()
         if (authCheck.isFailure) return@withContext Result.failure(authCheck.exceptionOrNull()!!)
-        apiClient.createArtist(name, photoUrl, isFeatured, displayOrder, bio, authCheck.getOrNull())
+        apiClient.createArtist(name, photoUrl, isFeatured, displayOrder, bio, authCheck.getOrNull()).also {
+            if (it.isSuccess) memoryArtists = null
+        }
     }
 
     suspend fun updateArtist(
@@ -307,7 +445,9 @@ class OnlineMusicRepository(
             "image_url" to (if (photoUrl.isNullOrBlank()) null else photoUrl.trim()),
             "bio" to (if (bio.isNullOrBlank()) null else bio.trim())
         )
-        apiClient.updateArtist(id, updates, authCheck.getOrNull())
+        apiClient.updateArtist(id, updates, authCheck.getOrNull()).also {
+            if (it.isSuccess) memoryArtists = null
+        }
     }
 
     suspend fun fetchSongsByArtistId(artistId: String): Result<List<Song>> = apiClient.fetchSongsByArtistId(artistId)
@@ -412,7 +552,12 @@ class OnlineMusicRepository(
         val authCheck = verifyAdminAccess()
         if (authCheck.isFailure) return@withContext Result.failure(authCheck.exceptionOrNull()!!)
         val res = apiClient.updateArtist(id, mapOf("is_featured" to isFeatured), authCheck.getOrNull())
-        if (res.isSuccess) Result.success(true) else Result.failure(res.exceptionOrNull() ?: Exception("Failed to toggle featured status"))
+        if (res.isSuccess) {
+            memoryArtists = null
+            Result.success(true)
+        } else {
+            Result.failure(res.exceptionOrNull() ?: Exception("Failed to toggle featured status"))
+        }
     }
 
     suspend fun deleteArtist(id: String, photoUrl: String? = null): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -421,7 +566,9 @@ class OnlineMusicRepository(
         }
         val authCheck = verifyAdminAccess()
         if (authCheck.isFailure) return@withContext Result.failure(authCheck.exceptionOrNull()!!)
-        apiClient.deleteArtist(id, photoUrl, authCheck.getOrNull())
+        apiClient.deleteArtist(id, photoUrl, authCheck.getOrNull()).also {
+            if (it.isSuccess) memoryArtists = null
+        }
     }
 
     suspend fun reorderArtists(orderedArtistIds: List<String>): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -433,19 +580,43 @@ class OnlineMusicRepository(
                 apiClient.updateArtist(id, mapOf("display_order" to i), authCheck.getOrNull())
             }
         }
+        memoryArtists = null
         Result.success(true)
     }
 
     suspend fun uploadArtistImage(context: Context, imageUri: Uri, artistId: String? = null): Result<String> = withContext(Dispatchers.IO) {
         val authCheck = verifyAdminAccess()
         if (authCheck.isFailure) return@withContext Result.failure(authCheck.exceptionOrNull()!!)
+        val reservation = UploadRoundRobinRouter.reserveArtistSlot()
+        val targetProject = reservation.targetProject
         try {
             val bytes = context.contentResolver.openInputStream(imageUri)?.use { it.readBytes() }
-                ?: return@withContext Result.failure(Exception("Failed to read image data"))
+                ?: run {
+                    val ex = Exception("Failed to read image data")
+                    UploadRoundRobinRouter.reportFailure(reservation, ex)
+                    return@withContext Result.failure(ex)
+                }
             val targetFolder = if (!artistId.isNullOrBlank() && apiClient.isValidUuid(artistId)) artistId.trim() else java.util.UUID.randomUUID().toString()
             val fileName = "artists/$targetFolder/artist_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}.jpg"
-            apiClient.uploadArtistPhoto(bytes, fileName, "image/jpeg", authCheck.getOrNull())
+            val routingKey = artistId ?: targetFolder
+            Log.i(TAG, "[ARTIST IMAGE UPLOAD] Uploading artist photo to ${targetProject.name} (Slot ${reservation.slotIndex}, Seq ${reservation.sequenceNumber})")
+            val uploadRes = apiClient.uploadArtistPhoto(
+                bytes = bytes,
+                fileName = fileName,
+                mimeType = "image/jpeg",
+                firebaseIdToken = authCheck.getOrNull(),
+                routingKey = routingKey,
+                targetProject = targetProject
+            )
+            if (uploadRes.isSuccess) {
+                UploadRoundRobinRouter.commitSuccess(reservation)
+                Log.i(TAG, "[ARTIST IMAGE UPLOAD SUCCESS] URL=${uploadRes.getOrNull()} on ${targetProject.name}")
+            } else {
+                UploadRoundRobinRouter.reportFailure(reservation, uploadRes.exceptionOrNull())
+            }
+            uploadRes
         } catch (t: Throwable) {
+            UploadRoundRobinRouter.reportFailure(reservation, t)
             Result.failure(t)
         }
     }
@@ -456,8 +627,8 @@ class OnlineMusicRepository(
             if (result.isSuccess && result.getOrNull()?.isNotEmpty() == true) {
                 return@withContext result.getOrNull()!!
             }
-            // Dynamically derive albums from real published songs
-            val songsRes = apiClient.fetchPublishedSongs(limit = 300)
+            // Dynamically derive albums from real published songs (coalesced with catalog cache)
+            val songsRes = getAllPublishedSongs(limit = 300)
             if (songsRes.isSuccess) {
                 val songs = songsRes.getOrNull() ?: emptyList()
                 val albumMap = songs.groupBy { (it.album.ifBlank { "Single" }) to it.artist }
@@ -519,22 +690,26 @@ class OnlineMusicRepository(
         bucket: String,
         path: String,
         file: java.io.File,
-        mimeType: String
+        mimeType: String,
+        routingKey: String? = null,
+        targetProject: SupabaseMediaProject? = null
     ): Result<String> {
         val authCheck = verifyAdminAccess()
         if (authCheck.isFailure) return Result.failure(authCheck.exceptionOrNull()!!)
-        return apiClient.uploadStorageFile(bucket, path, file, mimeType, authCheck.getOrNull())
+        return apiClient.uploadStorageFile(bucket, path, file, mimeType, authCheck.getOrNull(), routingKey, targetProject)
     }
 
     suspend fun uploadStorageFile(
         bucket: String,
         path: String,
         bytes: ByteArray,
-        mimeType: String
+        mimeType: String,
+        routingKey: String? = null,
+        targetProject: SupabaseMediaProject? = null
     ): Result<String> {
         val authCheck = verifyAdminAccess()
         if (authCheck.isFailure) return Result.failure(authCheck.exceptionOrNull()!!)
-        return apiClient.uploadStorageFile(bucket, path, bytes, mimeType, authCheck.getOrNull())
+        return apiClient.uploadStorageFile(bucket, path, bytes, mimeType, authCheck.getOrNull(), routingKey, targetProject)
     }
 
     suspend fun deleteStorageFile(bucket: String, pathOrUrl: String): Result<Boolean> {
@@ -548,32 +723,77 @@ class OnlineMusicRepository(
     }
 
     suspend fun insertSong(metadata: Map<String, Any?>): Result<String> {
+        Log.i("GlassMusicBackend", "insertSong started (is_published=${metadata["is_published"]}, title=${metadata["title"]})")
         val authCheck = verifyAdminAccess()
-        if (authCheck.isFailure) return Result.failure(authCheck.exceptionOrNull()!!)
-        return apiClient.insertSong(metadata, authCheck.getOrNull())
+        if (authCheck.isFailure) {
+            Log.e("GlassMusicBackend", "insertSong blocked: ${authCheck.exceptionOrNull()?.message}")
+            return Result.failure(authCheck.exceptionOrNull()!!)
+        }
+        return apiClient.insertSong(metadata, authCheck.getOrNull()).also {
+            if (it.isSuccess) {
+                invalidateCatalogCache()
+                Log.i("GlassMusicBackend", "insertSong succeeded: songId=${it.getOrNull()}")
+            } else {
+                Log.e("GlassMusicBackend", "insertSong failed: ${it.exceptionOrNull()?.message}")
+            }
+        }
     }
 
     suspend fun updateSong(songId: String, updates: Map<String, Any?>): Result<Boolean> {
+        Log.i("GlassMusicBackend", "updateSong started (songId=$songId, fields=${updates.keys}, is_published=${updates["is_published"]})")
         val authCheck = verifyAdminAccess()
-        if (authCheck.isFailure) return Result.failure(authCheck.exceptionOrNull()!!)
-        return apiClient.updateSong(songId, updates, authCheck.getOrNull())
+        if (authCheck.isFailure) {
+            Log.e("GlassMusicBackend", "updateSong blocked: ${authCheck.exceptionOrNull()?.message}")
+            return Result.failure(authCheck.exceptionOrNull()!!)
+        }
+        return apiClient.updateSong(songId, updates, authCheck.getOrNull()).also {
+            if (it.isSuccess) {
+                invalidateCatalogCache()
+                Log.i("GlassMusicBackend", "updateSong succeeded: songId=$songId")
+            } else {
+                Log.e("GlassMusicBackend", "updateSong failed: songId=$songId, error=${it.exceptionOrNull()?.message}")
+            }
+        }
     }
 
     suspend fun deleteSong(songId: String): Result<Boolean> {
         val authCheck = verifyAdminAccess()
         if (authCheck.isFailure) return Result.failure(authCheck.exceptionOrNull()!!)
-        return apiClient.deleteSong(songId, authCheck.getOrNull())
+        return apiClient.deleteSong(songId, authCheck.getOrNull()).also {
+            if (it.isSuccess) invalidateCatalogCache()
+        }
     }
 
     suspend fun fetchAllAdminSongs(searchQuery: String? = null): Result<List<Song>> {
+        if (!com.example.firebase.FirebaseManager.isAdmin()) {
+            return fetchPublishedFallback(searchQuery)
+        }
         val authCheck = verifyAdminAccess()
+        if (authCheck.isFailure) {
+            return fetchPublishedFallback(searchQuery)
+        }
         val token = authCheck.getOrNull()
         val res = apiClient.fetchAllAdminSongs(searchQuery, token)
         if (res.isSuccess) {
             return res
         }
-        val fallback = apiClient.fetchPublishedSongs(limit = 300)
+        val fallback = fetchPublishedFallback(searchQuery)
         return if (fallback.isSuccess) fallback else res
+    }
+
+    private suspend fun fetchPublishedFallback(searchQuery: String?): Result<List<Song>> {
+        val fallback = apiClient.fetchPublishedSongs(limit = 300)
+        if (fallback.isSuccess && !searchQuery.isNullOrBlank()) {
+            val q = searchQuery.trim()
+            val filtered = (fallback.getOrNull() ?: emptyList()).filter {
+                it.title.contains(q, ignoreCase = true) ||
+                    it.artist.contains(q, ignoreCase = true) ||
+                    it.album.contains(q, ignoreCase = true) ||
+                    it.genre.contains(q, ignoreCase = true)
+            }
+            return Result.success(filtered)
+        }
+        return fallback
     }
 
     // --- Song Requests ---
@@ -627,9 +847,10 @@ class OnlineMusicRepository(
         artistName: String,
         message: String,
         userId: String?,
-        userEmail: String?
+        userEmail: String?,
+        songId: String? = null
     ): Result<SongRequest> = withContext(Dispatchers.IO) {
-        val remoteResult = apiClient.submitSongRequest(songName, artistName, message, userId, userEmail)
+        val remoteResult = apiClient.submitSongRequest(songName, artistName, message, userId, userEmail, songId)
         if (remoteResult.isSuccess) {
             val req = remoteResult.getOrNull()!!
             // Also store locally for instant offline availability
@@ -640,23 +861,8 @@ class OnlineMusicRepository(
             return@withContext remoteResult
         } else {
             val ex = remoteResult.exceptionOrNull()
-            Log.w(TAG, "Supabase request submission failed (${ex?.message}), caching locally...")
-            // If table hasn't been created yet or offline, save locally
-            val nowStr = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
-            val localReq = SongRequest(
-                id = java.util.UUID.randomUUID().toString(),
-                songName = songName.trim(),
-                artistName = artistName.trim(),
-                message = message.trim(),
-                userId = userId,
-                userEmail = userEmail,
-                status = "pending",
-                createdAt = nowStr
-            )
-            val current = getLocalCachedRequests().toMutableList()
-            current.add(0, localReq)
-            saveLocalCachedRequests(current)
-            return@withContext Result.success(localReq)
+            Log.e(TAG, "Supabase request submission failed: ${ex?.message}")
+            return@withContext remoteResult
         }
     }
 

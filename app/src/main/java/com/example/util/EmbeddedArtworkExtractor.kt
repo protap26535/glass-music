@@ -48,6 +48,129 @@ object EmbeddedArtworkExtractor {
         return null
     }
 
+    fun extractEmbeddedLyrics(file: File): String? {
+        if (!file.exists() || !file.canRead() || file.length() < 10) return null
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                val header = ByteArray(10)
+                if (raf.read(header) < 10) return null
+                if (header[0] == 'I'.code.toByte() &&
+                    header[1] == 'D'.code.toByte() &&
+                    header[2] == '3'.code.toByte()
+                ) {
+                    return parseId3Lyrics(raf, header)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun parseId3Lyrics(raf: RandomAccessFile, header: ByteArray): String? {
+        val version = header[3].toInt() and 0xFF
+        val flags = header[5].toInt() and 0xFF
+        val tagSize = ((header[6].toInt() and 0x7F) shl 21) or
+            ((header[7].toInt() and 0x7F) shl 14) or
+            ((header[8].toInt() and 0x7F) shl 7) or
+            (header[9].toInt() and 0x7F)
+
+        var currentPos = 10L
+        val endPos = (10L + tagSize.toLong()).coerceAtMost(raf.length())
+
+        if ((flags and 0x40) != 0 && currentPos + 4 <= endPos) {
+            raf.seek(currentPos)
+            val extSize: Long = if (version == 4) {
+                val b = ByteArray(4)
+                raf.readFully(b)
+                (((b[0].toInt() and 0x7F) shl 21) or ((b[1].toInt() and 0x7F) shl 14) or
+                    ((b[2].toInt() and 0x7F) shl 7) or (b[3].toInt() and 0x7F)).toLong()
+            } else {
+                raf.readInt().toLong() and 0xFFFFFFFFL
+            }
+            if (extSize in 1..(endPos - currentPos)) {
+                currentPos += extSize
+            }
+        }
+
+        while (currentPos < endPos) {
+            raf.seek(currentPos)
+            if (version == 2) {
+                if (currentPos + 6 > endPos) break
+                val frameIdBytes = ByteArray(3)
+                raf.readFully(frameIdBytes)
+                if (frameIdBytes[0].toInt() == 0) break
+                val frameId = String(frameIdBytes, Charsets.US_ASCII)
+                val sizeBytes = ByteArray(3)
+                raf.readFully(sizeBytes)
+                val frameSize = ((sizeBytes[0].toInt() and 0xFF) shl 16) or
+                    ((sizeBytes[1].toInt() and 0xFF) shl 8) or
+                    (sizeBytes[2].toInt() and 0xFF)
+                if (frameSize <= 0 || currentPos + 6 + frameSize > endPos + 100) break
+                if (frameId == "ULT") {
+                    val frameData = ByteArray(frameSize)
+                    raf.readFully(frameData)
+                    return extractUsltPayload(frameData)
+                }
+                currentPos += 6 + frameSize
+            } else {
+                if (currentPos + 10 > endPos) break
+                val frameIdBytes = ByteArray(4)
+                raf.readFully(frameIdBytes)
+                if (frameIdBytes[0].toInt() == 0) break
+                val frameId = String(frameIdBytes, Charsets.US_ASCII)
+                val frameSize = if (version == 4) {
+                    val b = ByteArray(4)
+                    raf.readFully(b)
+                    ((b[0].toInt() and 0x7F) shl 21) or ((b[1].toInt() and 0x7F) shl 14) or
+                        ((b[2].toInt() and 0x7F) shl 7) or (b[3].toInt() and 0x7F)
+                } else {
+                    raf.readInt()
+                }
+                raf.skipBytes(2)
+                if (frameSize <= 0 || currentPos + 10 + frameSize > endPos + 1000) break
+                if (frameId == "USLT") {
+                    val frameData = ByteArray(frameSize)
+                    raf.readFully(frameData)
+                    return extractUsltPayload(frameData)
+                }
+                currentPos += 10 + frameSize
+            }
+        }
+        return null
+    }
+
+    private fun extractUsltPayload(data: ByteArray): String? {
+        // USLT: [encoding:1][language:3][content descriptor (null-terminated)][lyrics text]
+        if (data.size <= 4) return null
+        val encoding = data[0].toInt() and 0xFF
+        var offset = 4
+        if (encoding == 1 || encoding == 2) {
+            while (offset + 1 < data.size) {
+                if (data[offset].toInt() == 0 && data[offset + 1].toInt() == 0) {
+                    offset += 2
+                    break
+                }
+                offset += 2
+            }
+        } else {
+            while (offset < data.size && data[offset].toInt() != 0) {
+                offset++
+            }
+            offset++
+        }
+        if (offset >= data.size) return null
+        val charset = when (encoding) {
+            0 -> Charsets.ISO_8859_1
+            1 -> Charsets.UTF_16
+            2 -> Charsets.UTF_16BE
+            else -> Charsets.UTF_8
+        }
+        return String(data, offset, data.size - offset, charset)
+            .replace("\u0000", "")
+            .trim()
+            .takeIf { it.isNotBlank() }
+    }
+
     private fun parseId3(raf: RandomAccessFile, header: ByteArray): ByteArray? {
         val version = header[3].toInt() and 0xFF // 2 = v2.2, 3 = v2.3, 4 = v2.4
         val flags = header[5].toInt() and 0xFF

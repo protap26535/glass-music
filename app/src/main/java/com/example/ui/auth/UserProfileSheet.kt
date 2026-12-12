@@ -21,9 +21,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.firebase.AppUser
+import com.example.ui.GlassLevel
 import com.example.ui.MusicViewModel
+import com.example.ui.liquidGlass
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -42,7 +45,7 @@ fun UserProfileSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF0F172A).copy(alpha = 0.98f),
+        containerColor = Color.Transparent,
         contentColor = Color.White,
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = Color.White.copy(alpha = 0.4f))
@@ -52,8 +55,9 @@ fun UserProfileSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .liquidGlass(cornerRadius = 28.dp, alpha = 0.20f, level = GlassLevel.FLOATING, refractBackdrop = false)
                 .padding(horizontal = 24.dp)
-                .padding(bottom = 36.dp),
+                .padding(top = 12.dp, bottom = 36.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // User Avatar
@@ -175,7 +179,33 @@ fun UserProfileSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            val wrappedStatus by viewModel.wrappedCoordinator.publicationStatus.collectAsStateWithLifecycle()
+            if (wrappedStatus.isAnyWrappedAvailable) {
+                Spacer(modifier = Modifier.height(20.dp))
+
+                // Action: Music Wrapped & History
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF8B5CF6).copy(alpha = 0.14f))
+                        .border(1.dp, Color(0xFFA78BFA).copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                        .clickable {
+                            viewModel.setScreen("wrapped_history")
+                            onDismiss()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFFA78BFA))
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text("Music Wrapped & History", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+            } else {
+                Spacer(modifier = Modifier.height(20.dp))
+            }
 
             // Action: Sign Out
             Row(

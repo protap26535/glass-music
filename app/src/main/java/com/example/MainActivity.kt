@@ -1,18 +1,13 @@
 package com.example
 
-import android.Manifest
-import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import com.example.firebase.AdminNotificationManager
+import com.example.firebase.NewMusicNotificationHelper
 import com.example.ui.MusicAppUI
 import com.example.ui.MusicViewModel
 import com.example.ui.theme.MyApplicationTheme
@@ -20,14 +15,6 @@ import com.example.ui.theme.MyApplicationTheme
 class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: MusicViewModel
-
-    private val notificationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        if (isGranted) {
-            AdminNotificationManager.subscribeToUpdatesTopic(this)
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,7 +25,9 @@ class MainActivity : ComponentActivity() {
         // Instantiate the centralized Music ViewModel
         viewModel = ViewModelProvider(this)[MusicViewModel::class.java]
 
-        handleDeepLinkIntent(intent)
+        if (savedInstanceState == null) {
+            handleDeepLinkIntent(intent)
+        }
 
         setContent {
             MyApplicationTheme {
@@ -46,20 +35,18 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Defer background housekeeping and notification registration until after initial layout
+        // Defer FCM topic sync until after initial layout; topic registration does not depend on notification permission
         window.decorView.post {
             AdminNotificationManager.cleanupInvalidTopicQueueIfUnsupported(this@MainActivity)
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
-                    AdminNotificationManager.subscribeToUpdatesTopic(this@MainActivity)
-                } else {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            } else {
-                AdminNotificationManager.subscribeToUpdatesTopic(this@MainActivity)
-            }
+            AdminNotificationManager.subscribeToUpdatesTopic(this@MainActivity)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Keep topic subscription active if Play Services became ready or user enabled notifications in Settings
+        AdminNotificationManager.subscribeToUpdatesTopic(this)
+        viewModel.onAppResumed()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -69,11 +56,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {
-        if (intent == null) return
-        val songId = intent.getStringExtra("DEEP_LINK_SONG_ID")
-            ?: intent.data?.getQueryParameter("song_id")
-            ?: intent.data?.lastPathSegment?.takeIf { intent.data?.host == "song" }
+        val dataString = intent?.dataString.orEmpty()
+        if (dataString.contains("wrapped", ignoreCase = true) && !viewModel.wrappedCoordinator.isWrappedCurrentlyAvailable()) {
+            android.util.Log.i("WRAPPED_PIPELINE", "Blocked Wrapped deep link outside active availability window")
+            viewModel.clearWrappedFromBackStack()
+            return
+        }
+        val songId = NewMusicNotificationHelper.extractSongIdFromIntent(intent)
         if (!songId.isNullOrBlank()) {
+            android.util.Log.i("GlassMusicFCM", "Deep-link song_id detected from intent: songId=$songId")
+            NewMusicNotificationHelper.consumeDeepLinkExtras(intent)
             viewModel.playSongById(songId)
         }
     }

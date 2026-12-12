@@ -1,15 +1,16 @@
 package com.example.firebase
 
-import android.app.NotificationChannel
+import android.Manifest
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.example.MainActivity
+import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.util.AppNotificationChannels
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 
@@ -17,70 +18,99 @@ class AppFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        Log.d(TAG, "New Firebase Messaging token generated: $token")
+        Log.i(TAG_FCM, "onNewToken invoked (prefix=${token.take(8)}..., len=${token.length})")
+        Log.i(TAG_TOPIC, "Triggering topic resubscription for '${NewMusicNotificationHelper.TOPIC_ALL_USERS}' after token refresh")
+        AdminNotificationManager.resubscribeOnTokenRefresh(applicationContext, token)
     }
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
-        Log.d(TAG, "Message received from: ${remoteMessage.from}")
-
-        val title = remoteMessage.notification?.title 
-            ?: remoteMessage.data["title"] 
-            ?: "Remix Glass Music"
-        val body = remoteMessage.notification?.body 
-            ?: remoteMessage.data["body"] 
-            ?: "New tunes await you in Remix Glass Music!"
-        val songId = remoteMessage.data["song_id"]
-        val playlistId = remoteMessage.data["playlist_id"]
-
-        showNotification(title, body, songId, playlistId)
-    }
-
-    private fun showNotification(title: String, body: String, songId: String?, playlistId: String?) {
-        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channelId = "remix_glass_music_updates"
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                channelId,
-                "Remix Glass Music Updates",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "Updates about new song drops, trending playlists, and music announcements"
-            }
-            notificationManager.createNotificationChannel(channel)
-        }
-
-        val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            if (songId != null) {
-                putExtra("DEEP_LINK_SONG_ID", songId)
-            }
-            if (playlistId != null) {
-                putExtra("DEEP_LINK_PLAYLIST_ID", playlistId)
-            }
-        }
-
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            System.currentTimeMillis().toInt(),
-            intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        Log.i(
+            TAG_FCM,
+            "onMessageReceived from=${remoteMessage.from}, messageId=${remoteMessage.messageId}, hasNotification=${remoteMessage.notification != null}, dataKeys=${remoteMessage.data.keys}"
         )
 
-        val notification = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title)
-            .setContentText(body)
+        val content = NewMusicNotificationHelper.buildNotificationContent(
+            data = remoteMessage.data,
+            remoteTitle = remoteMessage.notification?.title,
+            remoteBody = remoteMessage.notification?.body,
+            remoteImageUrl = remoteMessage.notification?.imageUrl?.toString()
+        )
+
+        Log.d(
+            TAG_FCM,
+            "Parsed FCM payload: type=${content.notificationType}, songId=${content.songId}, channelId=${content.channelId}, hasCover=${!content.coverUrl.isNullOrBlank()}"
+        )
+        showNotification(content)
+    }
+
+    private fun showNotification(content: NewMusicNotificationContent) {
+        AppNotificationChannels.initChannels(this)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(TAG_FCM, "Notification suppressed in foreground: POST_NOTIFICATIONS permission not granted")
+            return
+        }
+
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (notificationManager == null) {
+            Log.e(TAG_FCM, "Notification post failed: NotificationManager service unavailable")
+            return
+        }
+        val pendingIntent = NewMusicNotificationHelper.buildContentIntent(
+            context = this,
+            songId = content.songId,
+            playlistId = content.playlistId,
+            notificationType = content.notificationType
+        )
+
+        val coverBitmap = NewMusicNotificationHelper.fetchDownsampledCoverBitmap(content.coverUrl)
+
+        val builder = NotificationCompat.Builder(this, content.channelId)
+            .setSmallIcon(AppNotificationChannels.NOTIFICATION_ICON_RES)
+            .setColor(ContextCompat.getColor(this, R.color.purple_500))
+            .setContentTitle(content.title)
+            .setContentText(content.body)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .build()
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
 
-        notificationManager.notify(System.currentTimeMillis().toInt(), notification)
+        if (coverBitmap != null) {
+            builder
+                .setLargeIcon(coverBitmap)
+                .setStyle(
+                    NotificationCompat.BigPictureStyle()
+                        .bigPicture(coverBitmap)
+                        .bigLargeIcon(null as Bitmap?)
+                        .setBigContentTitle(content.title)
+                        .setSummaryText(content.body)
+                )
+        } else {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(content.body))
+        }
+
+        val notificationId = NewMusicNotificationHelper.notificationIdFor(
+            songId = content.songId,
+            fallbackKey = content.playlistId ?: "${content.title}:${content.body}"
+        )
+
+        try {
+            notificationManager.notify(notificationId, builder.build())
+            Log.i(
+                TAG_FCM,
+                "Notification displayed (notificationId=$notificationId, channelId=${content.channelId}, songId=${content.songId}, coverLoaded=${coverBitmap != null})"
+            )
+        } catch (secEx: SecurityException) {
+            Log.e(TAG_FCM, "Notification post failed with SecurityException: ${secEx.message}", secEx)
+        }
     }
 
     companion object {
-        private const val TAG = "FCMService"
+        private const val TAG_FCM = "GlassMusicFCM"
+        private const val TAG_TOPIC = "GlassMusicTopic"
     }
 }

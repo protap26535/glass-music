@@ -9,13 +9,12 @@ object SupabaseConfig {
     private const val KEY_URL = "custom_supabase_url"
     private const val KEY_ANON_KEY = "custom_supabase_anon_key"
     private const val KEY_R2_BASE_URL = "custom_r2_base_url"
+    private const val KEY_SHARE_BASE_URL = "custom_share_base_url"
 
     private var prefs: SharedPreferences? = null
 
     fun init(context: Context) {
-        if (prefs == null) {
-            prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        }
+        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         logDiagnosticConfig()
     }
 
@@ -89,6 +88,34 @@ object SupabaseConfig {
         return url.isNotBlank() && (url.startsWith("https://") || url.startsWith("http://"))
     }
 
+    /**
+     * Optional custom web share domain (e.g., https://glassmusic.app) configured via BuildConfig
+     * or custom preferences. Returns empty string when not yet provisioned.
+     */
+    fun getShareBaseUrl(): String {
+        val custom = prefs?.getString(KEY_SHARE_BASE_URL, null)
+        if (!custom.isNullOrBlank()) {
+            val trimmed = custom.trim().trimEnd('/')
+            if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+                return trimmed
+            }
+        }
+        return try {
+            val configured = BuildConfig.SHARE_BASE_URL.trim().trimEnd('/')
+            if (configured.isNotBlank() &&
+                !configured.equals("optional", ignoreCase = true) &&
+                !configured.contains("placeholder") &&
+                (configured.startsWith("https://") || configured.startsWith("http://"))
+            ) {
+                configured
+            } else {
+                ""
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     fun isConfigured(): Boolean {
         val url = getSupabaseUrl()
         val key = getSupabaseAnonKey()
@@ -109,6 +136,22 @@ object SupabaseConfig {
             }
             apply()
         }
+    }
+
+    fun saveShareBaseUrl(shareBaseUrl: String?) {
+        prefs?.edit()?.apply {
+            val trimmed = shareBaseUrl?.trim()?.trimEnd('/').orEmpty()
+            if (trimmed.isNotBlank()) {
+                putString(KEY_SHARE_BASE_URL, trimmed)
+            } else {
+                remove(KEY_SHARE_BASE_URL)
+            }
+            apply()
+        }
+    }
+
+    fun clearCustomConfig() {
+        prefs?.edit()?.clear()?.apply()
     }
 
     fun buildStoragePublicUrl(bucket: String, fileName: String): String {

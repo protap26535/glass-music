@@ -98,14 +98,9 @@ object AudioSourceResolver {
 
         if (raw.isBlank() || raw.equals("null", ignoreCase = true)) return ""
 
-        val baseUrl = SupabaseConfig.getSupabaseUrl().trimEnd('/')
         val resolved = if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
-            val cleanPath = raw.trimStart('/')
-            if (cleanPath.startsWith("music/")) {
-                "$baseUrl/storage/v1/object/public/$cleanPath"
-            } else {
-                "$baseUrl/storage/v1/object/public/music/$cleanPath"
-            }
+            val cleanPath = raw.trimStart('/').removePrefix("music/")
+            SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_2, "music", cleanPath)
         } else {
             raw
         }
@@ -145,16 +140,49 @@ object AudioSourceResolver {
             return null
         }
 
-        val baseUrl = SupabaseConfig.getSupabaseUrl().trimEnd('/')
-        return if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
-            val cleanPath = raw.trimStart('/')
-            if (cleanPath.startsWith("covers/")) {
-                "$baseUrl/storage/v1/object/public/$cleanPath"
-            } else {
-                "$baseUrl/storage/v1/object/public/covers/$cleanPath"
-            }
+        val resolved = if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
+            val cleanPath = raw.trimStart('/').removePrefix("covers/")
+            SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_3, "covers", cleanPath)
         } else {
             raw
+        }
+        return sanitizeArtworkUrl(resolved)
+    }
+
+    /**
+     * Sanitizes artwork URLs to ensure valid RFC URI encoding (spaces -> %20)
+     * preventing HTTP 400 Bad Request responses when requesting artwork over HTTP.
+     */
+    fun sanitizeArtworkUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            return trimmed
+        }
+        return if (trimmed.contains(" ")) {
+            try {
+                val parsed = Uri.parse(trimmed)
+                val scheme = parsed.scheme ?: "https"
+                val authority = parsed.authority ?: return trimmed.replace(" ", "%20")
+                val path = parsed.path ?: ""
+                val cleanPath = path.split("/").joinToString("/") { segment ->
+                    try {
+                        java.net.URLEncoder.encode(java.net.URLDecoder.decode(segment, "UTF-8"), "UTF-8")
+                            .replace("+", "%20")
+                    } catch (e: Exception) {
+                        segment.replace(" ", "%20")
+                    }
+                }
+                val builder = Uri.Builder()
+                    .scheme(scheme)
+                    .encodedAuthority(authority)
+                    .encodedPath(cleanPath)
+                parsed.query?.let { builder.encodedQuery(it) }
+                builder.build().toString()
+            } catch (e: Exception) {
+                trimmed.replace(" ", "%20")
+            }
+        } else {
+            trimmed
         }
     }
 

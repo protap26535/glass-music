@@ -236,52 +236,93 @@ object BulkUploadEngine {
             }
             tempAudioFile = audioCopyRes.getOrThrow()
 
-            onProgressUpdate(BulkItemStatus.UPLOADING_AUDIO, "Uploading audio track (${tempAudioFile.length() / 1024 / 1024} MB)...")
             val sanitizedAudioName = AdminMediaHelper.sanitizeStorageFileName(item.audioFileName, "mp3")
-            val audioUploadRes = repository.uploadStorageFile("music", sanitizedAudioName, tempAudioFile, item.audioMimeType ?: "audio/mpeg")
+            val audioReservation = UploadRoundRobinRouter.reserveAudioSlot()
+            val audioProject = audioReservation.targetProject
+
+            onProgressUpdate(BulkItemStatus.UPLOADING_AUDIO, "Uploading audio track (Slot ${audioReservation.slotIndex}, Seq ${audioReservation.sequenceNumber}) to ${audioProject.name} (${tempAudioFile.length() / 1024 / 1024} MB)...")
+            val audioUploadRes = repository.uploadStorageFile(
+                bucket = "music",
+                path = sanitizedAudioName,
+                file = tempAudioFile,
+                mimeType = item.audioMimeType ?: "audio/mpeg",
+                targetProject = audioProject
+            )
             if (audioUploadRes.isFailure) {
-                val err = "Audio storage upload failed: ${audioUploadRes.exceptionOrNull()?.message}"
+                val ex = audioUploadRes.exceptionOrNull()
+                val err = "Audio storage upload failed on ${audioProject.name}: ${ex?.message}"
+                UploadRoundRobinRouter.reportFailure(audioReservation, ex)
                 onProgressUpdate(BulkItemStatus.FAILED, err)
                 return@withContext Result.failure(Exception(err))
             }
             val audioPublicUrl = audioUploadRes.getOrThrow()
+            // Commit round-robin advance on successful audio upload
+            UploadRoundRobinRouter.commitSuccess(audioReservation)
 
-            // STEP 2: Optional Cover Upload
+            // STEP 2: Optional Cover Upload using independent Round Robin distribution
             var coverPublicUrl: String? = null
             if (item.coverUri != null) {
+                val coverReservation = UploadRoundRobinRouter.reserveCoverSlot()
+                val coverProject = coverReservation.targetProject
                 try {
-                    onProgressUpdate(BulkItemStatus.UPLOADING_COVER, "Uploading companion artwork...")
+                    onProgressUpdate(BulkItemStatus.UPLOADING_COVER, "Uploading companion artwork (Slot ${coverReservation.slotIndex}) to ${coverProject.name}...")
                     val coverExt = (item.coverFileName ?: "cover.jpg").substringAfterLast(".", "jpg")
                     val coverCopyRes = AdminMediaHelper.copyUriToTempFileWithResult(context, item.coverUri!!, "bulk_cover", coverExt)
                     if (coverCopyRes.isSuccess) {
                         tempCoverFile = coverCopyRes.getOrThrow()
                         val sanitizedCoverName = AdminMediaHelper.sanitizeStorageFileName(item.coverFileName ?: "cover.jpg", "jpg")
-                        val coverUploadRes = repository.uploadStorageFile("covers", sanitizedCoverName, tempCoverFile, "image/jpeg")
+                        val coverUploadRes = repository.uploadStorageFile(
+                            bucket = "covers",
+                            path = sanitizedCoverName,
+                            file = tempCoverFile,
+                            mimeType = "image/jpeg",
+                            targetProject = coverProject
+                        )
                         if (coverUploadRes.isSuccess) {
                             coverPublicUrl = coverUploadRes.getOrThrow()
+                            UploadRoundRobinRouter.commitSuccess(coverReservation)
+                        } else {
+                            UploadRoundRobinRouter.reportFailure(coverReservation, coverUploadRes.exceptionOrNull())
                         }
+                    } else {
+                        UploadRoundRobinRouter.reportFailure(coverReservation, coverCopyRes.exceptionOrNull())
                     }
                 } catch (t: Throwable) {
+                    UploadRoundRobinRouter.reportFailure(coverReservation, t)
                     Log.w(TAG, "Optional cover upload skipped: ${t.message}")
                 }
             }
 
-            // STEP 3: Optional Lyrics Upload
+            // STEP 3: Optional Lyrics Upload using independent Round Robin distribution
             var lyricsPublicUrl: String? = null
             if (item.lyricsUri != null) {
+                val lyricsReservation = UploadRoundRobinRouter.reserveLyricsSlot()
+                val lyricsProject = lyricsReservation.targetProject
                 try {
-                    onProgressUpdate(BulkItemStatus.UPLOADING_LYRICS, "Uploading synchronized lyrics (.lrc)...")
+                    onProgressUpdate(BulkItemStatus.UPLOADING_LYRICS, "Uploading synchronized lyrics (Slot ${lyricsReservation.slotIndex}) to ${lyricsProject.name} (.lrc)...")
                     val lyricsExt = (item.lyricsFileName ?: "lyrics.lrc").substringAfterLast(".", "lrc")
                     val lyricsCopyRes = AdminMediaHelper.copyUriToTempFileWithResult(context, item.lyricsUri!!, "bulk_lyrics", lyricsExt)
                     if (lyricsCopyRes.isSuccess) {
                         tempLyricsFile = lyricsCopyRes.getOrThrow()
                         val sanitizedLrcName = AdminMediaHelper.sanitizeStorageFileName(item.lyricsFileName ?: "lyrics.lrc", "lrc")
-                        val lyricsUploadRes = repository.uploadStorageFile("lyrics", sanitizedLrcName, tempLyricsFile, "text/plain")
+                        val lyricsUploadRes = repository.uploadStorageFile(
+                            bucket = "lyrics",
+                            path = sanitizedLrcName,
+                            file = tempLyricsFile,
+                            mimeType = "text/plain",
+                            targetProject = lyricsProject
+                        )
                         if (lyricsUploadRes.isSuccess) {
                             lyricsPublicUrl = lyricsUploadRes.getOrThrow()
+                            UploadRoundRobinRouter.commitSuccess(lyricsReservation)
+                        } else {
+                            UploadRoundRobinRouter.reportFailure(lyricsReservation, lyricsUploadRes.exceptionOrNull())
                         }
+                    } else {
+                        UploadRoundRobinRouter.reportFailure(lyricsReservation, lyricsCopyRes.exceptionOrNull())
                     }
                 } catch (t: Throwable) {
+                    UploadRoundRobinRouter.reportFailure(lyricsReservation, t)
                     Log.w(TAG, "Optional lyrics upload skipped: ${t.message}")
                 }
             }

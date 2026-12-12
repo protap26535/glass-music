@@ -9,12 +9,15 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -23,6 +26,25 @@ class MusicRepository(
     private val context: Context
 ) {
     private val TAG = "MusicRepository"
+    private val cachedFileSizes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val customCoverOverrides = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile
+    private var overridesIndexReady = false
+
+    init {
+        CoroutineScope(Dispatchers.IO).launch {
+            com.example.util.PlaylistBackupManager.restorePlaylistsIfNeeded(context, musicDao)
+            com.example.util.PlaylistBackupManager.backupPlaylists(context, musicDao)
+        }
+    }
+
+    private suspend fun triggerBackup() {
+        com.example.util.PlaylistBackupManager.backupPlaylists(context, musicDao)
+    }
+
+    companion object {
+        private val SUPPORTED_AUDIO_EXTENSIONS = setOf("mp3", "m4a", "flac", "wav", "aac", "ogg")
+    }
 
     // Exposed Flows from Room DB
     val playlists: Flow<List<PlaylistEntity>> = musicDao.getAllPlaylists()
@@ -41,12 +63,15 @@ class MusicRepository(
         if (existing != null) {
             return@withContext -1L
         }
-        musicDao.insertPlaylist(PlaylistEntity(name = name, coverPath = coverPath))
+        val id = musicDao.insertPlaylist(PlaylistEntity(name = name, coverPath = coverPath))
+        triggerBackup()
+        id
     }
 
     suspend fun deletePlaylist(id: Long) = withContext(Dispatchers.IO) {
         musicDao.deletePlaylist(id)
         musicDao.clearPlaylistSongs(id)
+        triggerBackup()
     }
 
     suspend fun renamePlaylist(id: Long, name: String): Boolean = withContext(Dispatchers.IO) {
@@ -55,17 +80,18 @@ class MusicRepository(
             return@withContext false
         }
         musicDao.renamePlaylist(id, name)
+        triggerBackup()
         true
     }
 
     suspend fun updatePlaylistCover(id: Long, coverPath: String?) = withContext(Dispatchers.IO) {
         musicDao.updatePlaylistCover(id, coverPath)
+        triggerBackup()
     }
 
     suspend fun updatePlaylistOrder(playlists: List<PlaylistEntity>) = withContext(Dispatchers.IO) {
-        playlists.forEachIndexed { index, playlist ->
-            musicDao.updatePlaylistOrder(playlist.id, index)
-        }
+        musicDao.updatePlaylistOrdersBatch(playlists.map { it.id })
+        triggerBackup()
     }
 
     fun getSongsForPlaylist(playlistId: Long): Flow<List<PlaylistSongEntity>> = 
@@ -92,24 +118,30 @@ class MusicRepository(
                 artist = song.artist,
                 duration = song.duration,
                 album = song.album,
-                order = 9999 // Let's set a default or compute it later
+                order = 9999, // Let's set a default or compute it later
+                artworkUri = song.coverUrl ?: song.artworkUri,
+                audioUrl = song.audioUrl ?: if (song.isOnline) song.path else null,
+                isOnline = song.isOnline,
+                r2ObjectKey = song.r2ObjectKey
             )
         )
+        triggerBackup()
         true
     }
 
     suspend fun removeSongFromPlaylist(playlistId: Long, songPath: String) = withContext(Dispatchers.IO) {
         musicDao.removeSongFromPlaylist(playlistId, songPath)
+        triggerBackup()
     }
 
     suspend fun removeSongFromPlaylistById(id: Long) = withContext(Dispatchers.IO) {
         musicDao.deletePlaylistSongById(id)
+        triggerBackup()
     }
 
     suspend fun updatePlaylistSongOrder(songs: List<PlaylistSongEntity>) = withContext(Dispatchers.IO) {
-        songs.forEachIndexed { index, song ->
-            musicDao.updatePlaylistSongOrder(song.id, index)
-        }
+        musicDao.updatePlaylistSongOrdersBatch(songs.map { it.id })
+        triggerBackup()
     }
 
     // Favorites Operations
@@ -167,12 +199,30 @@ class MusicRepository(
         musicDao.trimRecentlyPlayedToLimit()
     }
 
+    val downloadRegistry: DownloadRegistryStore by lazy {
+        DownloadRegistryStore(SharedPrefsDownloadRegistryBacking(context))
+    }
+
     private val customScannedFolderSongs = java.util.concurrent.CopyOnWriteArrayList<Song>()
     private val _refreshTrigger = kotlinx.coroutines.flow.MutableStateFlow(0)
 
-    suspend fun addDownloadedSong(song: Song) = withContext(Dispatchers.IO) {
-        if (customScannedFolderSongs.none { it.path == song.path }) {
-            customScannedFolderSongs.add(song)
+    suspend fun addDownloadedSong(song: Song, downloadKey: String? = null) = withContext(Dispatchers.IO) {
+        val canonicalPath = LocalSongDeduplicator.canonicalizePath(song.path)
+        val normalizedSong = if (canonicalPath != song.path) {
+            song.copy(path = canonicalPath, id = canonicalPath)
+        } else {
+            song
+        }
+        if (!downloadKey.isNullOrBlank()) {
+            downloadRegistry.registerCompletedDownload(downloadKey, normalizedSong.path)
+        }
+        val existingIdx = customScannedFolderSongs.indexOfFirst {
+            LocalSongDeduplicator.canonicalizePath(it.path) == canonicalPath
+        }
+        if (existingIdx >= 0) {
+            customScannedFolderSongs[existingIdx] = normalizedSong
+        } else {
+            customScannedFolderSongs.add(normalizedSong)
         }
         triggerLocalRefresh()
     }
@@ -181,9 +231,19 @@ class MusicRepository(
     fun loadAllSongs(): Flow<List<Song>> {
         val rawSongsFlow: Flow<List<Song>> = _refreshTrigger.map {
             val songs = queryMediaStore().toMutableList()
+            val knownCanonicalPaths = songs
+                .map { LocalSongDeduplicator.canonicalizePath(it.path) }
+                .toMutableSet()
+
             // Append any tracks scanned from user-selected storage access framework folders or downloads
             for (customSong in customScannedFolderSongs) {
-                if (songs.none { it.path == customSong.path }) {
+                val customCanonical = LocalSongDeduplicator.canonicalizePath(customSong.path)
+                val fileExists = if (customCanonical.startsWith("content://")) {
+                    true
+                } else {
+                    File(customCanonical).let { it.exists() && it.length() > 0L }
+                }
+                if (fileExists && knownCanonicalPaths.add(customCanonical)) {
                     songs.add(customSong)
                 }
             }
@@ -192,8 +252,12 @@ class MusicRepository(
                 val musicDir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC)
                 if (musicDir != null && musicDir.exists()) {
                     musicDir.listFiles()?.forEach { file ->
-                        if (file.isFile && file.length() > 0 && listOf("mp3", "m4a", "flac", "wav", "aac", "ogg").contains(file.extension.lowercase())) {
-                            if (songs.none { it.path == file.absolutePath } && customScannedFolderSongs.none { it.path == file.absolutePath }) {
+                        val fileLen = file.length()
+                        if (file.isFile && fileLen > 0L && SUPPORTED_AUDIO_EXTENSIONS.contains(file.extension.lowercase())) {
+                            val fileCanonical = LocalSongDeduplicator.canonicalizePath(file.absolutePath)
+                            cachedFileSizes[file.absolutePath] = fileLen
+                            cachedFileSizes[fileCanonical] = fileLen
+                            if (knownCanonicalPaths.add(fileCanonical)) {
                                 val meta = AdminMediaHelper.extractAudioMetadata(context, Uri.fromFile(file))
                                 val title = if (meta.title.isNotBlank()) meta.title else file.nameWithoutExtension
                                 val artist = if (meta.artist.isNotBlank()) meta.artist else "Unknown Artist"
@@ -201,14 +265,14 @@ class MusicRepository(
                                 val duration = if (meta.durationMs > 0) meta.durationMs else 180000L
                                 songs.add(
                                     Song(
-                                        path = file.absolutePath,
+                                        path = fileCanonical,
                                         title = title,
                                         artist = artist,
                                         album = album,
                                         duration = duration,
                                         genre = "Downloaded",
                                         sourceType = SongSourceType.LOCAL,
-                                        id = file.absolutePath
+                                        id = fileCanonical
                                     )
                                 )
                             }
@@ -218,21 +282,35 @@ class MusicRepository(
             } catch (e: Exception) {
                 Log.w(TAG, "Error loading downloaded songs: ${e.message}")
             }
-            if (songs.isEmpty()) {
+            val deduplicated = LocalSongDeduplicator.deduplicate(
+                songs = songs,
+                registeredDownloadPaths = downloadRegistry.getAllRegisteredPaths()
+            ).toMutableList()
+            if (deduplicated.isEmpty()) {
                 val generated = AudioSynthesizer.generatePremiumDefaultTracks(context)
-                songs.addAll(generated)
+                deduplicated.addAll(generated)
             }
-            songs.toList()
+            deduplicated.toList()
         }.flowOn(Dispatchers.IO)
 
         return rawSongsFlow.combine(musicDao.getAllSongOverrides()) { rawSongs: List<Song>, overrides: List<SongOverrideEntity> ->
+            val freshCovers = HashMap<String, String>()
+            for (o in overrides) {
+                val cp = o.customCoverPath
+                if (!cp.isNullOrBlank()) {
+                    freshCovers[o.filePath] = cp
+                }
+            }
+            customCoverOverrides.clear()
+            customCoverOverrides.putAll(freshCovers)
+            overridesIndexReady = true
+
+            if (overrides.isEmpty()) {
+                return@combine rawSongs
+            }
             val overridesMap = overrides.associateBy { it.uniqueId }
             rawSongs.mapNotNull { song ->
-                val size = if (song.path.startsWith("content://")) {
-                    AdminMediaHelper.getFileSize(context, Uri.parse(song.path))
-                } else {
-                    File(song.path).length()
-                }
+                val size = getOrComputeFileSize(song.path)
                 val uniqueId = "${song.path}|$size|${song.duration}"
                 val override = overridesMap[uniqueId]
                 
@@ -255,6 +333,17 @@ class MusicRepository(
         }.flowOn(Dispatchers.IO)
     }
 
+    private fun getOrComputeFileSize(path: String): Long {
+        cachedFileSizes[path]?.let { return it }
+        val computed = if (path.startsWith("content://")) {
+            AdminMediaHelper.getFileSize(context, Uri.parse(path))
+        } else {
+            File(path).length()
+        }
+        cachedFileSizes[path] = computed
+        return computed
+    }
+
     // Load hidden songs
     fun loadHiddenSongs(): Flow<List<Song>> {
         val rawSongsFlow: Flow<List<Song>> = flow {
@@ -267,13 +356,10 @@ class MusicRepository(
         }.flowOn(Dispatchers.IO)
 
         return rawSongsFlow.combine(musicDao.getAllSongOverrides()) { rawSongs: List<Song>, overrides: List<SongOverrideEntity> ->
+            if (overrides.none { it.isHidden }) return@combine emptyList()
             val overridesMap = overrides.associateBy { it.uniqueId }
             rawSongs.mapNotNull { song ->
-                val size = if (song.path.startsWith("content://")) {
-                    AdminMediaHelper.getFileSize(context, Uri.parse(song.path))
-                } else {
-                    File(song.path).length()
-                }
+                val size = getOrComputeFileSize(song.path)
                 val uniqueId = "${song.path}|$size|${song.duration}"
                 val override = overridesMap[uniqueId]
                 
@@ -301,7 +387,8 @@ class MusicRepository(
             MediaStore.Audio.Media.ALBUM,
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.DATA,
-            MediaStore.Audio.Media.YEAR
+            MediaStore.Audio.Media.YEAR,
+            MediaStore.Audio.Media.SIZE
         )
         
         // Filter to real songs, exclude voice recordings or tiny sounds
@@ -317,60 +404,69 @@ class MusicRepository(
                 val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                 val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
                 val yearCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
+                val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
 
                 while (cursor.moveToNext()) {
                     val path = cursor.getString(dataCol) ?: ""
-                    if (path.isNotEmpty() && File(path).exists()) {
-                        val extension = File(path).extension.lowercase()
-                        val supported = listOf("mp3", "m4a", "flac", "wav", "aac", "ogg")
-                        if (supported.contains(extension)) {
-                            val rawTitle = cursor.getString(titleCol)
-                            val rawArtist = cursor.getString(artistCol)
-                            val rawAlbum = cursor.getString(albumCol)
-
-                            val title = if (rawTitle.isNullOrBlank() || rawTitle.trim() == "<unknown>") {
-                                File(path).nameWithoutExtension
-                            } else {
-                                rawTitle.trim()
-                            }
-                            val artist = if (rawArtist.isNullOrBlank() || rawArtist.trim() == "<unknown>") {
-                                "Unknown Artist"
-                            } else {
-                                rawArtist.trim()
-                            }
-                            val album = if (rawAlbum.isNullOrBlank() || rawAlbum.trim() == "<unknown>") {
-                                "Unknown Album"
-                            } else {
-                                rawAlbum.trim()
-                            }
-
-                            var duration = cursor.getLong(durationCol)
-                            if (duration <= 0) {
-                                val retriever = MediaMetadataRetriever()
-                                try {
-                                    retriever.setDataSource(path)
-                                    val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                    duration = durStr?.toLongOrNull() ?: 0L
-                                } catch (e: Exception) {
-                                    // ignore
-                                } finally {
-                                    try {
-                                        retriever.release()
-                                    } catch (e: Exception) {}
+                    if (path.isNotEmpty()) {
+                        val file = File(path)
+                        if (file.exists()) {
+                            val extension = file.extension.lowercase()
+                            if (SUPPORTED_AUDIO_EXTENSIONS.contains(extension)) {
+                                if (sizeCol >= 0) {
+                                    val msSize = cursor.getLong(sizeCol)
+                                    if (msSize > 0L) {
+                                        cachedFileSizes[path] = msSize
+                                    }
                                 }
-                            }
+                                val rawTitle = cursor.getString(titleCol)
+                                val rawArtist = cursor.getString(artistCol)
+                                val rawAlbum = cursor.getString(albumCol)
 
-                            list.add(
-                                Song(
-                                    path = path,
-                                    title = title,
-                                    artist = artist,
-                                    album = album,
-                                    duration = duration,
-                                    year = cursor.getInt(yearCol),
-                                    genre = "Local Music"
+                                val title = if (rawTitle.isNullOrBlank() || rawTitle.trim() == "<unknown>") {
+                                    file.nameWithoutExtension
+                                } else {
+                                    rawTitle.trim()
+                                }
+                                val artist = if (rawArtist.isNullOrBlank() || rawArtist.trim() == "<unknown>") {
+                                    "Unknown Artist"
+                                } else {
+                                    rawArtist.trim()
+                                }
+                                val album = if (rawAlbum.isNullOrBlank() || rawAlbum.trim() == "<unknown>") {
+                                    "Unknown Album"
+                                } else {
+                                    rawAlbum.trim()
+                                }
+
+                                var duration = cursor.getLong(durationCol)
+                                if (duration <= 0) {
+                                    val retriever = MediaMetadataRetriever()
+                                    try {
+                                        retriever.setDataSource(path)
+                                        val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                        duration = durStr?.toLongOrNull() ?: 0L
+                                    } catch (e: Exception) {
+                                        // ignore
+                                    } finally {
+                                        try {
+                                            retriever.release()
+                                        } catch (e: Exception) {}
+                                    }
+                                }
+
+                                list.add(
+                                    Song(
+                                        path = path,
+                                        title = title,
+                                        artist = artist,
+                                        album = album,
+                                        duration = duration,
+                                        year = cursor.getInt(yearCol),
+                                        genre = "Local Music"
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -383,10 +479,14 @@ class MusicRepository(
 
     // Artwork Extraction (Retrieves raw JPEG/PNG bytes embeded in files with disk caching)
     suspend fun getEmbeddedArtwork(songPath: String): ByteArray? = withContext(Dispatchers.IO) {
-        // First check if there is a song override with a custom cover path
-        val override = musicDao.getSongOverrideByPath(songPath)
-        if (override != null && override.customCoverPath != null) {
-            val customCoverFile = File(override.customCoverPath)
+        // Fast O(1) in-memory override lookup avoids SQLite IPC for songs without custom covers
+        val customCoverPath = if (overridesIndexReady) {
+            customCoverOverrides[songPath]
+        } else {
+            musicDao.getSongOverrideByPath(songPath)?.customCoverPath
+        }
+        if (!customCoverPath.isNullOrBlank()) {
+            val customCoverFile = File(customCoverPath)
             if (customCoverFile.exists()) {
                 try {
                     return@withContext customCoverFile.readBytes()
@@ -442,83 +542,54 @@ class MusicRepository(
     }
 
     // Full Lyrics System (Hybrid Flow)
+    private val lyricsResolver by lazy {
+        HybridLyricsResolver(
+            getOverrideByPath = { path -> musicDao.getSongOverrideByPath(path) },
+            getCachedLyrics = { path -> musicDao.getCachedLyrics(path) },
+            cacheLyrics = { entity -> musicDao.cacheLyrics(entity) },
+            deleteCachedLyrics = { path -> musicDao.deleteCachedLyrics(path) },
+            readFileText = { path -> readLrcFromFilePath(path) },
+            findLocalLyricsFile = { path -> findLocalLyricsFile(path) },
+            extractEmbeddedLyrics = { path -> extractEmbeddedLyrics(path) },
+            fetchUrlText = { url -> SupabaseApiClient.sharedInstance.fetchUrlText(url) }
+        )
+    }
+
     fun isLrcFormat(text: String): Boolean {
         return LrcParser.parse(text).isSynced
     }
 
+    suspend fun resolveLyrics(song: Song): LyricsLookupResult = withContext(Dispatchers.IO) {
+        lyricsResolver.resolveLyrics(song)
+    }
+
+    suspend fun hasExistingLyrics(song: Song): Boolean = withContext(Dispatchers.IO) {
+        lyricsResolver.hasExistingLyrics(song)
+    }
+
+    suspend fun saveGeneratedLyrics(song: Song, lyricsText: String, isSynced: Boolean): Boolean = withContext(Dispatchers.IO) {
+        lyricsResolver.saveGeneratedLyrics(song, lyricsText, isSynced)
+    }
+
     suspend fun getLyrics(song: Song): Pair<String, Boolean> = withContext(Dispatchers.IO) {
-        // Step 0: Check Room Offline Database cache (cached lyrics for local or online songs)
-        val cached = musicDao.getCachedLyrics(song.path)
-        if (cached != null && (!song.isOnline || (cached.lyricsText != "Lyrics unavailable for this online track." && cached.lyricsText.isNotBlank()))) {
-            return@withContext Pair(cached.lyricsText, cached.isSynced)
-        }
-
-        // Step 0.5: If online song has a lyrics_lrc_url or lyrics_url, fetch from network and cache
-        if (song.isOnline) {
-            val rawLrc = song.lyricsLrcUrl ?: song.lyricsUrl
-            val lrcUrl = if (!rawLrc.isNullOrBlank() && !rawLrc.equals("null", ignoreCase = true)) {
-                if (!rawLrc.startsWith("http://") && !rawLrc.startsWith("https://")) {
-                    SupabaseConfig.buildStoragePublicUrl("lyrics", rawLrc)
-                } else rawLrc
-            } else null
-
-            if (!lrcUrl.isNullOrBlank()) {
-                val fetchedText = SupabaseApiClient().fetchUrlText(lrcUrl)
-                if (!fetchedText.isNullOrBlank()) {
-                    val isSynced = isLrcFormat(fetchedText)
-                    musicDao.cacheLyrics(
-                        LyricsCacheEntity(
-                            songPath = song.path,
-                            lyricsText = fetchedText,
-                            isSynced = isSynced
-                        )
-                    )
-                    return@withContext Pair(fetchedText, isSynced)
+        when (val result = lyricsResolver.resolveLyrics(song)) {
+            is LyricsLookupResult.Found -> Pair(result.rawText, result.parseResult.isSynced)
+            is LyricsLookupResult.NotFound -> {
+                val msg = if (song.isOnline) {
+                    "Lyrics unavailable for this online track."
+                } else {
+                    "Lyrics unavailable for this track."
                 }
-            }
-            return@withContext Pair("Lyrics unavailable for this online track.", false)
-        }
-
-        // Step 1: Check Metadata Database (SongOverride) for custom LRC path or associated filePath
-        val override = musicDao.getSongOverrideByPath(song.path)
-        if (override != null) {
-            // Check custom linked LRC path first
-            if (!override.customLrcPath.isNullOrBlank()) {
-                val customLrc = readLrcFromFilePath(override.customLrcPath)
-                if (!customLrc.isNullOrBlank()) {
-                    val isSynced = isLrcFormat(customLrc)
-                    return@withContext Pair(customLrc, isSynced)
-                }
-            }
-            // Check LRC associated with the overridden filePath in the database
-            val dbAssociatedLrc = findLocalLyricsFile(override.filePath)
-            if (dbAssociatedLrc != null) {
-                return@withContext dbAssociatedLrc
+                Pair(msg, false)
             }
         }
-
-        // Step 2: Read Embedded Lyrics from the file tags (local files only)
-        val embedded = extractEmbeddedLyrics(song.path)
-        if (!embedded.isNullOrBlank()) {
-            val isSynced = isLrcFormat(embedded)
-            return@withContext Pair(embedded, isSynced)
-        }
-
-        // Step 3: Search for .lrc and .txt files in the same folder as the original path
-        val localLyrics = findLocalLyricsFile(song.path)
-        if (localLyrics != null) {
-            return@withContext localLyrics
-        }
-
-        // Default Empty State - triggers "Generate AI Lyrics" button in UI
-        return@withContext Pair("Lyrics unavailable for this track.", false)
     }
 
     private fun readLrcFromFilePath(filePath: String): String? {
         val file = File(filePath)
         return if (file.exists() && file.canRead()) {
             try {
-                file.readText()
+                readTextWithEncoding(file.readBytes())
             } catch (e: Exception) {
                 null
             }
@@ -527,9 +598,9 @@ class MusicRepository(
 
     private fun extractEmbeddedLyrics(songPath: String): String? {
         val file = File(songPath)
-        if (!file.exists() || !file.canRead() || file.length() < 100) return null
+        if (!file.exists() || !file.canRead() || file.length() < 10) return null
         val retriever = MediaMetadataRetriever()
-        return try {
+        val retrieverLyrics = try {
             retriever.setDataSource(songPath)
             // METADATA_KEY_LYRICS is key 1000 in Android MediaMetadataRetriever
             val lyrics = retriever.extractMetadata(1000)
@@ -541,6 +612,10 @@ class MusicRepository(
                 retriever.release()
             } catch (e: Throwable) {}
         }
+        if (!retrieverLyrics.isNullOrBlank()) {
+            return retrieverLyrics
+        }
+        return EmbeddedArtworkExtractor.extractEmbeddedLyrics(file)
     }
 
     private fun readTextWithEncoding(bytes: ByteArray): String {
@@ -779,6 +854,11 @@ class MusicRepository(
             )
 
             musicDao.insertSongOverride(updatedOverride)
+            if (customCoverPath != null) {
+                customCoverOverrides[songPath] = customCoverPath
+            } else {
+                customCoverOverrides.remove(songPath)
+            }
             true
         } catch (e: Exception) {
             Log.e("MusicRepository", "Error updating local metadata override: ${e.message}", e)
@@ -789,7 +869,7 @@ class MusicRepository(
     suspend fun updateSongLrcPath(songPath: String, customLrcPath: String?): Boolean = withContext(Dispatchers.IO) {
         try {
             val file = File(songPath)
-            val size = file.length()
+            val size = if (file.exists()) file.length() else 0L
             var duration = 0L
             val retriever = MediaMetadataRetriever()
             try {
@@ -806,9 +886,10 @@ class MusicRepository(
 
             val uniqueId = "$songPath|$size|$duration"
             val existingOverride = musicDao.getSongOverride(uniqueId)
+                ?: musicDao.getSongOverrideByPath(songPath)
 
             val updatedOverride = SongOverrideEntity(
-                uniqueId = uniqueId,
+                uniqueId = existingOverride?.uniqueId ?: uniqueId,
                 filePath = songPath,
                 fileSize = size,
                 duration = duration,
@@ -823,6 +904,7 @@ class MusicRepository(
             )
 
             musicDao.insertSongOverride(updatedOverride)
+            musicDao.deleteCachedLyrics(songPath)
             true
         } catch (e: Exception) {
             Log.e("MusicRepository", "Error updating local LRC path: ${e.message}", e)
@@ -908,11 +990,15 @@ class MusicRepository(
     }
 
     suspend fun clearLyricsCache(songPath: String) = withContext(Dispatchers.IO) {
-        musicDao.deleteCachedLyrics(songPath)
+        lyricsResolver.clearCache(songPath)
+    }
+
+    suspend fun clearLyricsCache(song: Song) = withContext(Dispatchers.IO) {
+        lyricsResolver.clearCache(song.path, song.id)
     }
 
     fun triggerLocalRefresh() {
-        _refreshTrigger.value = _refreshTrigger.value + 1
+        _refreshTrigger.update { it + 1 }
     }
 
     suspend fun scanDirectoryUri(treeUri: android.net.Uri): Int = withContext(Dispatchers.IO) {
@@ -942,7 +1028,8 @@ class MusicRepository(
                         sourceType = SongSourceType.LOCAL,
                         id = doc.uri.toString()
                     )
-                    if (customScannedFolderSongs.none { it.path == song.path }) {
+                    val canonical = LocalSongDeduplicator.canonicalizePath(song.path)
+                    if (customScannedFolderSongs.none { LocalSongDeduplicator.canonicalizePath(it.path) == canonical }) {
                         customScannedFolderSongs.add(song)
                         addedCount++
                     }
@@ -975,7 +1062,7 @@ class MusicRepository(
                 } else if (child.isFile) {
                     val name = child.name ?: ""
                     val ext = name.substringAfterLast('.', "").lowercase()
-                    if (listOf("mp3", "m4a", "flac", "wav", "aac", "ogg").contains(ext)) {
+                    if (SUPPORTED_AUDIO_EXTENSIONS.contains(ext)) {
                         collector.add(child)
                     }
                 }

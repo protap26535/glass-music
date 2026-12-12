@@ -19,8 +19,8 @@ android {
         applicationId = "com.aistudio.glassmusic.vwwmfh"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -44,12 +44,26 @@ android {
         val supabaseUrl = getSecretOrEnv("SUPABASE_URL")
         val supabaseAnonKey = getSecretOrEnv("SUPABASE_ANON_KEY")
         val r2PublicBaseUrl = getSecretOrEnv("R2_PUBLIC_BASE_URL", "optional")
+        val shareBaseUrl = getSecretOrEnv("SHARE_BASE_URL")
         val geminiApiKey = getSecretOrEnv("GEMINI_API_KEY")
 
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
         buildConfigField("String", "R2_PUBLIC_BASE_URL", "\"$r2PublicBaseUrl\"")
+        buildConfigField("String", "SHARE_BASE_URL", "\"$shareBaseUrl\"")
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            val projectKeystore = rootProject.file("debug.keystore")
+            if (projectKeystore.exists()) {
+                storeFile = projectKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
@@ -63,6 +77,7 @@ android {
         debug {
             isMinifyEnabled = false
             isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -72,6 +87,11 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
     }
 }
 
@@ -134,11 +154,15 @@ dependencies {
     // ID3 Tagging
     implementation(libs.mp3agic)
 
+    // WorkManager (Offline analytics synchronization)
+    implementation(libs.androidx.work.runtime.ktx)
+
     // Testing
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.core)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.androidx.work.testing)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
@@ -164,6 +188,9 @@ tasks.register("printSigningCertificates") {
             keystores.add(projectDebugKeystore)
         }
 
+        var activeSha1: String? = null
+        var activeSha256: String? = null
+
         keystores.forEachIndexed { index, file ->
             try {
                 val ks = KeyStore.getInstance(KeyStore.getDefaultType())
@@ -176,6 +203,11 @@ tasks.register("printSigningCertificates") {
                     val sha1 = mdSha1.digest(cert.encoded).joinToString(":") { String.format("%02X", it) }
                     val mdSha256 = MessageDigest.getInstance("SHA-256")
                     val sha256 = mdSha256.digest(cert.encoded).joinToString(":") { String.format("%02X", it) }
+
+                    if (activeSha1 == null) {
+                        activeSha1 = sha1
+                        activeSha256 = sha256
+                    }
 
                     println("\nKeystore [${index + 1}]: ${file.absolutePath}")
                     println("  Alias     : androiddebugkey")
@@ -191,14 +223,64 @@ tasks.register("printSigningCertificates") {
         if (googleServicesFile.exists()) {
             val content = googleServicesFile.readText()
             println("\nGoogle Services Configuration (app/google-services.json):")
-            val webClientIdRegex = Regex("\"client_id\":\\s*\"([^\"]+\\.apps\\.googleusercontent\\.com)\"")
-            val matches = webClientIdRegex.findAll(content).map { it.groupValues[1] }.distinct().toList()
-            matches.forEach { id ->
-                println("  OAuth Client ID: $id")
+            
+            try {
+                @Suppress("UNCHECKED_CAST")
+                val rootJson = groovy.json.JsonSlurper().parseText(content) as? Map<String, Any>
+                @Suppress("UNCHECKED_CAST")
+                val projectInfo = rootJson?.get("project_info") as? Map<String, Any>
+                val projectId = projectInfo?.get("project_id")?.toString() ?: "Unknown"
+                println("  Project ID     : $projectId")
+
+                @Suppress("UNCHECKED_CAST")
+                val clientList = rootJson?.get("client") as? List<Map<String, Any>>
+                if (!clientList.isNullOrEmpty()) {
+                    val clientObj = clientList[0]
+                    @Suppress("UNCHECKED_CAST")
+                    val clientInfo = clientObj["client_info"] as? Map<String, Any>
+                    @Suppress("UNCHECKED_CAST")
+                    val androidClientInfo = clientInfo?.get("android_client_info") as? Map<String, Any>
+                    val pkgName = androidClientInfo?.get("package_name")?.toString() ?: "Unknown"
+                    println("  Package Name   : $pkgName")
+
+                    println("  Registered OAuth Clients in Firebase:")
+                    @Suppress("UNCHECKED_CAST")
+                    val oauthList = clientObj["oauth_client"] as? List<Map<String, Any>>
+                    oauthList?.forEach { oauthObj ->
+                        val clientId = oauthObj["client_id"]?.toString() ?: ""
+                        val clientType = oauthObj["client_type"]?.toString() ?: ""
+                        val typeLabel = when (clientType) {
+                            "1" -> "Android (Type 1)"
+                            "3" -> "Web OAuth (Type 3)"
+                            else -> "Type $clientType"
+                        }
+                        @Suppress("UNCHECKED_CAST")
+                        val androidInfo = oauthObj["android_info"] as? Map<String, Any>
+                        val certHash = androidInfo?.get("certificate_hash")?.toString()
+
+                        println("    • [$typeLabel] $clientId")
+                        if (!certHash.isNullOrBlank()) {
+                            val formattedHash = certHash.chunked(2).joinToString(":").uppercase()
+                            val matchesActive = activeSha1?.replace(":", "")?.equals(certHash, ignoreCase = true) == true
+                            println("      Certificate SHA-1 : $formattedHash ${if (matchesActive) "✓ [MATCHES ACTIVE SIGNING CERTIFICATE]" else ""}")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                println("  Error parsing JSON: ${e.message}")
             }
+        } else {
+            println("\nWARNING: app/google-services.json NOT FOUND!")
         }
-        println("\nAction required if Status 10 occurs:")
-        println("  Copy the SHA-1 above -> Firebase Console -> Project Settings -> Your Apps -> Add Fingerprint")
+
+        val activeHashRaw = activeSha1?.replace(":", "")?.lowercase()
+        val isRegistered = googleServicesFile.exists() && activeHashRaw != null && googleServicesFile.readText().lowercase().contains(activeHashRaw)
+        println("\nFingerprint Match Status:")
+        if (isRegistered) {
+            println("  ✓ SUCCESS: Local signing certificate ($activeSha1) is REGISTERED in google-services.json!")
+        } else {
+            println("  ✗ MISMATCH: Local signing certificate ($activeSha1) NOT found in google-services.json.")
+        }
         println("=======================================================================\n")
     }
 }

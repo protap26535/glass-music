@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -13,15 +14,27 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
-class SupabaseApiClient {
+class SupabaseApiClient(
+    private val httpClient: OkHttpClient = sharedHttpClient
+) {
+    internal val client: OkHttpClient get() = httpClient
     private val TAG = "SupabaseApiClient"
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    companion object {
+        val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(60, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        val sharedInstance: SupabaseApiClient by lazy {
+            SupabaseApiClient(sharedHttpClient)
+        }
+    }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -108,25 +121,29 @@ class SupabaseApiClient {
         // Convert relative paths or internal storage keys into full URLs
         val audioUrl = rawAudioUrl?.let {
             if (!it.startsWith("http://") && !it.startsWith("https://")) {
-                SupabaseConfig.buildStoragePublicUrl("music", it)
+                val clean = it.trimStart('/').removePrefix("music/")
+                SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_2, "music", clean)
             } else it
         }
 
         val coverUrl = rawCoverUrl?.let {
             if (!it.startsWith("http://") && !it.startsWith("https://")) {
-                SupabaseConfig.buildStoragePublicUrl("covers", it)
+                val clean = it.trimStart('/').removePrefix("covers/")
+                SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_3, "covers", clean)
             } else it
         }
 
         val lyricsUrl = rawLyricsUrl?.let {
             if (!it.startsWith("http://") && !it.startsWith("https://")) {
-                SupabaseConfig.buildStoragePublicUrl("lyrics", it)
+                val clean = it.trimStart('/').removePrefix("lyrics/")
+                SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_4, "lyrics", clean)
             } else it
         }
 
         val lyricsLrcUrl = rawLyricsLrcUrl?.let {
             if (!it.startsWith("http://") && !it.startsWith("https://")) {
-                SupabaseConfig.buildStoragePublicUrl("lyrics", it)
+                val clean = it.trimStart('/').removePrefix("lyrics/")
+                SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_4, "lyrics", clean)
             } else it
         }
 
@@ -163,16 +180,39 @@ class SupabaseApiClient {
             artistId = null
         }
 
-        // Parse album title: check direct column first, then joined relational object
+        // Parse album title & album UUID: check direct column first, then joined relational object
         var albumTitle = "Cloud Album"
+        var albumId: String? = null
         if (obj.has("album") && !obj.isNull("album") && obj.optString("album").isNotBlank()) {
             albumTitle = obj.optString("album")
-        } else if (obj.has("albums") && !obj.isNull("albums")) {
+        }
+        if (obj.has("albums") && !obj.isNull("albums")) {
             val albumObj = obj.optJSONObject("albums")
-            if (albumObj != null && albumObj.has("title")) {
-                albumTitle = albumObj.optString("title", albumTitle)
+            if (albumObj != null) {
+                if (albumTitle == "Cloud Album" && albumObj.has("title")) {
+                    albumTitle = albumObj.optString("title", albumTitle)
+                }
+                val relAlbumId = albumObj.optString("id", "").trim()
+                if (relAlbumId.isNotBlank()) {
+                    albumId = relAlbumId
+                }
             }
         }
+        if (albumId == null && obj.has("album_id") && !obj.isNull("album_id")) {
+            val rawAlbumId = obj.optString("album_id", "").trim()
+            if (rawAlbumId.isNotBlank()) {
+                albumId = rawAlbumId
+            }
+        }
+        if (albumId != null && !isValidUuid(albumId)) {
+            albumId = null
+        }
+
+        val parsedYear = when {
+            obj.has("release_year") && !obj.isNull("release_year") -> obj.optInt("release_year", 2026)
+            obj.has("year") && !obj.isNull("year") -> obj.optInt("year", 2026)
+            else -> 2026
+        }.let { if (it in 1940..2100) it else 2026 }
 
         return Song(
             path = audioUrl ?: r2Key ?: id,
@@ -180,7 +220,7 @@ class SupabaseApiClient {
             artist = artistName,
             duration = durationMs,
             album = albumTitle,
-            year = 2026,
+            year = parsedYear,
             genre = genreVal,
             artworkUri = coverUrl,
             sourceType = SongSourceType.ONLINE,
@@ -192,7 +232,8 @@ class SupabaseApiClient {
             isFeatured = isFeatured,
             isPublished = isPublished,
             description = description,
-            artistId = artistId
+            artistId = artistId,
+            albumId = albumId
         )
     }
 
@@ -251,8 +292,6 @@ class SupabaseApiClient {
                 }
                 val bodyStr = resp.body?.string() ?: "[]"
                 Log.d("ONLINE_ROOT", "[ONLINE_ROOT] RAW_RESPONSE_LENGTH=${bodyStr.length}")
-                val preview = if (bodyStr.length > 500) bodyStr.substring(0, 500) + "..." else bodyStr
-                Log.d("ONLINE_ROOT", "[ONLINE_ROOT] RAW_RESPONSE=$preview")
 
                 val jsonArray = JSONArray(bodyStr)
                 val songs = mutableListOf<Song>()
@@ -278,6 +317,44 @@ class SupabaseApiClient {
             }
         } catch (e: Exception) {
             Log.e("ONLINE_ROOT", "[ONLINE_ROOT] Exception fetching songs: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchSongById(songId: String): Result<Song?> = withContext(Dispatchers.IO) {
+        val baseUrl = SupabaseConfig.getSupabaseUrl().trimEnd('/')
+        val cleanId = songId.trim()
+        if (!SupabaseConfig.isConfigured() || cleanId.isBlank()) {
+            return@withContext Result.failure(Exception("Supabase is not configured or song ID is blank."))
+        }
+
+        try {
+            val encodedId = java.net.URLEncoder.encode(cleanId, "UTF-8")
+            val url = "$baseUrl/rest/v1/songs?id=eq.$encodedId&select=*&limit=1"
+            val request = buildRequest(url)
+            httpClient.newCall(request).execute().use { resp ->
+                Log.d("GlassMusicBackend", "Supabase fetchSongById($cleanId) HTTP ${resp.code}")
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string() ?: ""
+                    Log.w("GlassMusicBackend", "Supabase fetchSongById($cleanId) error HTTP ${resp.code}: $errBody")
+                    return@withContext Result.failure(Exception("HTTP ${resp.code}: $errBody"))
+                }
+                val bodyStr = resp.body?.string() ?: "[]"
+                val jsonArray = JSONArray(bodyStr)
+                if (jsonArray.length() == 0) {
+                    Log.w("GlassMusicBackend", "Supabase fetchSongById($cleanId) returned 0 rows")
+                    return@withContext Result.success(null)
+                }
+                val songObj = jsonArray.getJSONObject(0)
+                val parsed = parseSongFromJson(songObj)
+                if (!parsed.isPublished && !com.example.firebase.FirebaseManager.isAdmin()) {
+                    Log.w("GlassMusicBackend", "Supabase fetchSongById($cleanId) hidden because is_published=false")
+                    return@withContext Result.success(null)
+                }
+                Result.success(parsed)
+            }
+        } catch (e: Exception) {
+            Log.w("GlassMusicBackend", "fetchSongById($cleanId) failed: ${e.message}")
             Result.failure(e)
         }
     }
@@ -357,7 +434,14 @@ class SupabaseApiClient {
             obj.has("artist_photo_url") && !obj.isNull("artist_photo_url") && obj.optString("artist_photo_url").isNotBlank() -> obj.optString("artist_photo_url")
             obj.has("image_url") && !obj.isNull("image_url") && obj.optString("image_url").isNotBlank() -> obj.optString("image_url")
             else -> null
-        }
+        }?.trim()
+        val resolvedPhotoUrl = if (!photoUrl.isNullOrBlank() && !photoUrl.equals("null", ignoreCase = true)) {
+            if (!photoUrl.startsWith("http://") && !photoUrl.startsWith("https://")) {
+                val clean = photoUrl.trimStart('/').removePrefix("artist-images/")
+                SupabaseStorageRouter.buildPublicUrl(SupabaseStorageRouter.PROJECT_5, "artist-images", clean)
+            } else photoUrl
+        } else null
+
         val isFeatured = when {
             obj.has("is_featured") && !obj.isNull("is_featured") -> obj.optBoolean("is_featured", true)
             else -> true
@@ -373,7 +457,7 @@ class SupabaseApiClient {
         return OnlineArtist(
             id = id,
             name = name,
-            imageUrl = photoUrl,
+            imageUrl = resolvedPhotoUrl,
             bio = bio,
             isFeatured = isFeatured,
             displayOrder = displayOrder,
@@ -741,16 +825,19 @@ class SupabaseApiClient {
         bytes: ByteArray,
         fileName: String,
         mimeType: String = "image/jpeg",
-        firebaseIdToken: String? = null
+        firebaseIdToken: String? = null,
+        routingKey: String? = null,
+        targetProject: SupabaseMediaProject? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeFileName = if (fileName.startsWith("artists/")) fileName else "artists/$fileName"
-        val primaryRes = uploadStorageFile("artist-images", safeFileName, bytes, mimeType, firebaseIdToken)
+        val project = targetProject ?: SupabaseStorageRouter.PROJECT_5
+        val primaryRes = uploadStorageFile("artist-images", safeFileName, bytes, mimeType, firebaseIdToken, routingKey ?: safeFileName, project)
         if (primaryRes.isSuccess) {
             return@withContext primaryRes
         }
         val err = primaryRes.exceptionOrNull()?.message ?: ""
         if (err.contains("Bucket not found", ignoreCase = true) || err.contains("NoSuchBucket", ignoreCase = true) || err.contains("404")) {
-            return@withContext Result.failure(Exception("Storage bucket 'artist-images' missing or not found in Supabase Storage. Please create public 'artist-images' bucket."))
+            return@withContext Result.failure(Exception("Storage bucket 'artist-images' missing or not found on ${project.name}. Please ensure public 'artist-images' bucket exists."))
         }
         primaryRes
     }
@@ -848,42 +935,40 @@ class SupabaseApiClient {
     suspend fun fetchUrlText(url: String): String? = withContext(Dispatchers.IO) {
         try {
             val trimmed = url.trim()
-            val anonKey = SupabaseConfig.getSupabaseAnonKey()
-
-            // If pointing to Supabase storage public endpoint on private bucket, try authenticated endpoint first
-            val targetUrl = if (trimmed.contains("supabase.co") && trimmed.contains("/storage/v1/object/public/")) {
-                trimmed.replace("/storage/v1/object/public/", "/storage/v1/object/authenticated/")
-            } else {
-                trimmed
+            if (trimmed.isBlank() ||
+                (!trimmed.startsWith("http://", ignoreCase = true) &&
+                 !trimmed.startsWith("https://", ignoreCase = true))
+            ) {
+                return@withContext null
             }
 
-            val reqBuilder = Request.Builder().url(targetUrl)
-            if (targetUrl.contains("supabase.co") && anonKey.isNotBlank()) {
-                reqBuilder.header("apikey", anonKey)
-                reqBuilder.header("Authorization", "Bearer $anonKey")
+            val reqBuilder = Request.Builder().url(trimmed)
+            val headers = SupabaseStorageRouter.getHeadersForUrl(trimmed)
+            for ((k, v) in headers) {
+                reqBuilder.header(k, v)
             }
 
-            val textResult = httpClient.newCall(reqBuilder.get().build()).execute().use { response ->
-                if (response.isSuccessful) {
-                    response.body?.string()
-                } else null
-            }
-
-            if (textResult != null) {
-                return@withContext textResult
-            }
-
-            // Fallback to original URL with headers
-            if (targetUrl != trimmed) {
-                val fallbackReq = Request.Builder().url(trimmed)
-                if (trimmed.contains("supabase.co") && anonKey.isNotBlank()) {
-                    fallbackReq.header("apikey", anonKey)
-                    fallbackReq.header("Authorization", "Bearer $anonKey")
+            httpClient.newCall(reqBuilder.get().build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "fetchUrlText HTTP ${response.code} for $trimmed")
+                    return@withContext null
                 }
-                httpClient.newCall(fallbackReq.get().build()).execute().use { fbResp ->
-                    if (fbResp.isSuccessful) fbResp.body?.string() else null
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                if (contentType.contains("text/html") || contentType.contains("application/json")) {
+                    Log.w(TAG, "fetchUrlText rejected non-lyrics Content-Type '$contentType' for $trimmed")
+                    return@withContext null
                 }
-            } else null
+                val text = response.body?.string()
+                if (text.isNullOrBlank() ||
+                    LyricsContentValidator.isLikelyHtmlOrJsonError(text) ||
+                    LyricsContentValidator.isPlaceholderOrErrorText(text)
+                ) {
+                    Log.w(TAG, "fetchUrlText rejected invalid/error payload for $trimmed")
+                    null
+                } else {
+                    text
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to fetch text from URL $url: ${e.message}")
             null
@@ -958,17 +1043,21 @@ class SupabaseApiClient {
     /**
      * Uploads a file directly to a Supabase Storage bucket using streaming from a File.
      * Prevents heap OutOfMemoryError for large MP3 tracks.
+     * Deterministically routes uploads across Projects 2–5 using SupabaseStorageRouter.
      */
     suspend fun uploadStorageFile(
         bucket: String,
         path: String,
         file: File,
         mimeType: String,
-        firebaseIdToken: String? = null
+        firebaseIdToken: String? = null,
+        routingKey: String? = null,
+        targetProject: SupabaseMediaProject? = null
     ): Result<String> = withContext(Dispatchers.IO) {
-        val baseUrl = SupabaseConfig.getSupabaseUrl().trimEnd('/')
-        val anonKey = SupabaseConfig.getSupabaseAnonKey()
         val cleanPath = path.trimStart('/')
+        val project = targetProject ?: SupabaseStorageRouter.getStorageProjectForBucket(bucket)
+        val baseUrl = project.baseUrl.trimEnd('/')
+        val publishableKey = project.publishableKey
 
         // Enforce admin verification before proceeding
         val adminCheck = com.example.firebase.FirebaseManager.verifyAdminAuthorization()
@@ -978,9 +1067,9 @@ class SupabaseApiClient {
             return@withContext Result.failure(adminCheck.exceptionOrNull() ?: SecurityException(err))
         }
 
-        if (!SupabaseConfig.isConfigured()) {
-            val errMsg = "Supabase is not configured in settings."
-            Log.e("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: false\nupload success/failure: failure\nSupabase error message: $errMsg")
+        if (baseUrl.isBlank() || publishableKey.isBlank()) {
+            val errMsg = "Supabase Storage project ${project.name} is not configured."
+            Log.e("SupabaseUpload", "[STORAGE UPLOAD ERROR] $errMsg")
             return@withContext Result.failure(Exception(errMsg))
         }
 
@@ -990,8 +1079,8 @@ class SupabaseApiClient {
             val effectiveToken = firebaseIdToken ?: adminCheck.getOrNull()
             val requestBuilder = Request.Builder()
                 .url(uploadUrl)
-                .header("apikey", anonKey)
-                .header("Authorization", "Bearer $anonKey")
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer $publishableKey")
                 .header("Content-Type", mimeType)
                 .header("x-upsert", "true")
             if (!effectiveToken.isNullOrBlank()) {
@@ -999,13 +1088,13 @@ class SupabaseApiClient {
             }
             val request = requestBuilder.post(requestBody).build()
 
-            Log.d("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: pending\nSupabase error message: none")
+            Log.d("SupabaseUpload", "[STORAGE UPLOAD START]\nProject: ${project.name} (ID: ${project.id})\nHost: ${Uri.parse(baseUrl).host}\nBucket: $bucket\nPath: $cleanPath")
 
             httpClient.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
-                    val publicUrl = resolvePublicUrlForStorage(bucket, cleanPath)
-                    Log.d("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: success\nSupabase error message: none")
-                    Log.d("StorageUpload", "[UPLOAD]\nfile name: $cleanPath\nbucket: $bucket\nstorage path: $cleanPath\ngenerated public URL: $publicUrl")
+                    val publicUrl = SupabaseStorageRouter.buildPublicUrl(project, bucket, cleanPath)
+                    Log.d("SupabaseUpload", "[STORAGE UPLOAD SUCCESS]\nProject: ${project.name}\nBucket: $bucket\nPath: $cleanPath\nURL: $publicUrl")
+                    Log.d("StorageUpload", "[UPLOAD]\nfile name: $cleanPath\nbucket: $bucket\nproject: ${project.name}\ngenerated public URL: $publicUrl")
                     Result.success(publicUrl)
                 } else {
                     val errorBody = response.body?.string() ?: ""
@@ -1015,30 +1104,41 @@ class SupabaseApiClient {
                     } catch (t: Throwable) {
                         "HTTP ${response.code}: ${response.message}"
                     }
-                    Log.e("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: failure\nSupabase error message: $errorMsg")
-                    Result.failure(Exception("Storage upload to '$bucket' failed: $errorMsg"))
+                    val detailedMsg = if (errorMsg.contains("row-level security", ignoreCase = true) || errorMsg.contains("violates", ignoreCase = true)) {
+                        "Storage RLS policy error on ${project.name}: Upload rejected by Row-Level Security for bucket '$bucket'. Configure INSERT storage policy in the Supabase Dashboard SQL Editor for ${project.name}."
+                    } else if (errorMsg.contains("not found", ignoreCase = true) || response.code == 404) {
+                        "Storage bucket '$bucket' not found on ${project.name}. Please ensure bucket '$bucket' exists in ${project.name} Storage."
+                    } else {
+                        "Storage upload to '${project.name}/$bucket' failed (HTTP ${response.code}): $errorMsg"
+                    }
+                    Log.e("SupabaseUpload", "[STORAGE UPLOAD FAILED]\nProject: ${project.name}\nBucket: $bucket\nCode: ${response.code}\nError: $detailedMsg")
+                    Result.failure(Exception(detailedMsg))
                 }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Storage file upload exception: ${t.message}", t)
-            Log.e("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: failure\nSupabase error message: ${t.message}")
-            Result.failure(Exception(t.message ?: "Storage upload failed", t))
+            Log.e(TAG, "Storage file upload exception on ${project.name}: ${t.message}", t)
+            Log.e("SupabaseUpload", "[STORAGE UPLOAD EXCEPTION]\nProject: ${project.name}\nBucket: $bucket\nError: ${t.message}")
+            Result.failure(Exception("Upload exception on ${project.name}: ${t.message}", t))
         }
     }
 
     /**
      * Uploads in-memory bytes directly to a Supabase Storage bucket.
+     * Deterministically routes uploads across Projects 2–5 using SupabaseStorageRouter.
      */
     suspend fun uploadStorageFile(
         bucket: String,
         path: String,
         bytes: ByteArray,
         mimeType: String,
-        firebaseIdToken: String? = null
+        firebaseIdToken: String? = null,
+        routingKey: String? = null,
+        targetProject: SupabaseMediaProject? = null
     ): Result<String> = withContext(Dispatchers.IO) {
-        val baseUrl = SupabaseConfig.getSupabaseUrl().trimEnd('/')
-        val anonKey = SupabaseConfig.getSupabaseAnonKey()
         val cleanPath = path.trimStart('/')
+        val project = targetProject ?: SupabaseStorageRouter.getStorageProjectForBucket(bucket)
+        val baseUrl = project.baseUrl.trimEnd('/')
+        val publishableKey = project.publishableKey
 
         // Enforce admin verification before proceeding
         val adminCheck = com.example.firebase.FirebaseManager.verifyAdminAuthorization()
@@ -1048,9 +1148,9 @@ class SupabaseApiClient {
             return@withContext Result.failure(adminCheck.exceptionOrNull() ?: SecurityException(err))
         }
 
-        if (!SupabaseConfig.isConfigured()) {
-            val errMsg = "Supabase is not configured in settings."
-            Log.e("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: false\nupload success/failure: failure\nSupabase error message: $errMsg")
+        if (baseUrl.isBlank() || publishableKey.isBlank()) {
+            val errMsg = "Supabase Storage project ${project.name} is not configured."
+            Log.e("SupabaseUpload", "[STORAGE UPLOAD ERROR] $errMsg")
             return@withContext Result.failure(Exception(errMsg))
         }
 
@@ -1060,8 +1160,8 @@ class SupabaseApiClient {
             val effectiveToken = firebaseIdToken ?: adminCheck.getOrNull()
             val requestBuilder = Request.Builder()
                 .url(uploadUrl)
-                .header("apikey", anonKey)
-                .header("Authorization", "Bearer $anonKey")
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer $publishableKey")
                 .header("Content-Type", mimeType)
                 .header("x-upsert", "true")
             if (!effectiveToken.isNullOrBlank()) {
@@ -1069,13 +1169,13 @@ class SupabaseApiClient {
             }
             val request = requestBuilder.post(requestBody).build()
 
-            Log.d("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: pending\nSupabase error message: none")
+            Log.d("SupabaseUpload", "[STORAGE UPLOAD START]\nProject: ${project.name} (ID: ${project.id})\nHost: ${Uri.parse(baseUrl).host}\nBucket: $bucket\nPath: $cleanPath")
 
             httpClient.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
-                    val publicUrl = resolvePublicUrlForStorage(bucket, cleanPath)
-                    Log.d("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: success\nSupabase error message: none")
-                    Log.d("StorageUpload", "[UPLOAD]\nfile name: $cleanPath\nbucket: $bucket\nstorage path: $cleanPath\ngenerated public URL: $publicUrl")
+                    val publicUrl = SupabaseStorageRouter.buildPublicUrl(project, bucket, cleanPath)
+                    Log.d("SupabaseUpload", "[STORAGE UPLOAD SUCCESS]\nProject: ${project.name}\nBucket: $bucket\nPath: $cleanPath\nURL: $publicUrl")
+                    Log.d("StorageUpload", "[UPLOAD]\nfile name: $cleanPath\nbucket: $bucket\nproject: ${project.name}\ngenerated public URL: $publicUrl")
                     Result.success(publicUrl)
                 } else {
                     val errorBody = response.body?.string() ?: ""
@@ -1085,27 +1185,37 @@ class SupabaseApiClient {
                     } catch (t: Throwable) {
                         "HTTP ${response.code}: ${response.message}"
                     }
-                    Log.e("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: failure\nSupabase error message: $errorMsg")
-                    Result.failure(Exception("Storage upload to '$bucket' failed: $errorMsg"))
+                    val detailedMsg = if (errorMsg.contains("row-level security", ignoreCase = true) || errorMsg.contains("violates", ignoreCase = true)) {
+                        "Storage RLS policy error on ${project.name}: Upload rejected by Row-Level Security for bucket '$bucket'. Configure INSERT storage policy in the Supabase Dashboard SQL Editor for ${project.name}."
+                    } else if (errorMsg.contains("not found", ignoreCase = true) || response.code == 404) {
+                        "Storage bucket '$bucket' not found on ${project.name}. Please ensure bucket '$bucket' exists in ${project.name} Storage."
+                    } else {
+                        "Storage upload to '${project.name}/$bucket' failed (HTTP ${response.code}): $errorMsg"
+                    }
+                    Log.e("SupabaseUpload", "[STORAGE UPLOAD FAILED]\nProject: ${project.name}\nBucket: $bucket\nCode: ${response.code}\nError: $detailedMsg")
+                    Result.failure(Exception(detailedMsg))
                 }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Storage upload exception: ${t.message}", t)
-            Log.e("SupabaseUpload", "[SUPABASE UPLOAD]\nbucket: $bucket\nstorage path: $cleanPath\nupload started: true\nupload success/failure: failure\nSupabase error message: ${t.message}")
-            Result.failure(Exception(t.message ?: "Storage upload failed", t))
+            Log.e(TAG, "Storage upload exception on ${project.name}: ${t.message}", t)
+            Log.e("SupabaseUpload", "[STORAGE UPLOAD EXCEPTION]\nProject: ${project.name}\nBucket: $bucket\nError: ${t.message}")
+            Result.failure(Exception("Upload exception on ${project.name}: ${t.message}", t))
         }
     }
 
     /**
      * Safely removes an object from Supabase Storage.
-     * Can receive either a relative path or full public URL.
+     * Identifies the hosting project from the URL to ensure files on Projects 2–5
+     * are deleted correctly with matching publishable keys.
      */
     suspend fun deleteStorageFile(bucket: String, pathOrUrl: String, firebaseIdToken: String? = null): Result<Boolean> = withContext(Dispatchers.IO) {
-        val baseUrl = SupabaseConfig.getSupabaseUrl().trimEnd('/')
-        val anonKey = SupabaseConfig.getSupabaseAnonKey()
-        if (!SupabaseConfig.isConfigured() || pathOrUrl.isBlank()) {
+        if (pathOrUrl.isBlank()) {
             return@withContext Result.success(true)
         }
+
+        val project = SupabaseStorageRouter.findProjectForUrl(pathOrUrl)
+        val baseUrl = project.baseUrl.trimEnd('/')
+        val publishableKey = project.publishableKey
 
         // Enforce admin verification before proceeding
         val adminCheck = com.example.firebase.FirebaseManager.verifyAdminAuthorization()
@@ -1129,8 +1239,8 @@ class SupabaseApiClient {
             val effectiveToken = firebaseIdToken ?: adminCheck.getOrNull()
             val requestBuilder = Request.Builder()
                 .url(deleteUrl)
-                .header("apikey", anonKey)
-                .header("Authorization", "Bearer $anonKey")
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer $publishableKey")
             if (!effectiveToken.isNullOrBlank()) {
                 requestBuilder.header("X-Firebase-Auth", effectiveToken)
             }
@@ -1138,6 +1248,7 @@ class SupabaseApiClient {
 
             httpClient.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
+                    Log.d("StorageDelete", "[STORAGE DELETE SUCCESS] Project: ${project.name}, Path: $relativePath")
                     return@withContext Result.success(true)
                 }
             }
@@ -1149,8 +1260,8 @@ class SupabaseApiClient {
             }
             val prefixRequest = Request.Builder()
                 .url(prefixUrl)
-                .header("apikey", anonKey)
-                .header("Authorization", "Bearer $anonKey")
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer $publishableKey")
                 .header("Content-Type", "application/json")
                 .delete(jsonPayload.toString().toRequestBody(jsonMediaType))
                 .build()
@@ -1159,7 +1270,7 @@ class SupabaseApiClient {
                 Result.success(resp.isSuccessful)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Safe storage file deletion encountered: ${e.message}")
+            Log.w(TAG, "Safe storage file deletion on ${project.name} encountered: ${e.message}")
             Result.success(true)
         }
     }
@@ -1269,6 +1380,7 @@ class SupabaseApiClient {
                     } else {
                         try { JSONObject(bodyStr).optString("id", "") } catch (t: Throwable) { "" }
                     }
+                    Log.i("GlassMusicBackend", "Supabase POST /rest/v1/songs HTTP $code -> songId=$insertedId")
                     return@withContext Result.success(insertedId)
                 }
 
@@ -1291,13 +1403,13 @@ class SupabaseApiClient {
                     currentJson = updated
                     continue
                 } else {
-                    Log.e(TAG, "Supabase insertSong failed (HTTP $code): $bodyStr")
+                    Log.e("GlassMusicBackend", "Supabase insertSong failed (HTTP $code): $bodyStr")
                     return@withContext Result.failure(Exception("Failed to insert song (HTTP $code): $bodyStr"))
                 }
             }
             Result.failure(Exception("Failed to insert song after retries"))
         } catch (t: Throwable) {
-            Log.e(TAG, "Error inserting song: ${t.message}", t)
+            Log.e("GlassMusicBackend", "Error inserting song: ${t.message}", t)
             Result.failure(Exception(t.message ?: "Failed to save song metadata to database", t))
         }
     }
@@ -1480,9 +1592,10 @@ class SupabaseApiClient {
                 Log.i(TAG, "SONG UPDATE RESPONSE: song UUID = $songId, artist UUID = $targetArtistId, HTTP status = ${response.code}, Supabase response = $bodyStr")
 
                 if (response.isSuccessful || response.code == 200 || response.code == 204) {
+                    Log.i("GlassMusicBackend", "Supabase PATCH /rest/v1/songs?id=eq.$songId HTTP ${response.code}")
                     Result.success(true)
                 } else {
-                    Log.e(TAG, "Update song failed (HTTP ${response.code}): $bodyStr")
+                    Log.e("GlassMusicBackend", "Supabase updateSong failed (HTTP ${response.code}): $bodyStr")
                     // If table does not yet have artist_id column, retry without artist_id
                     if (response.code == 400 && bodyStr.contains("artist_id") && updates.containsKey("artist_id")) {
                         Log.w(TAG, "songs table missing artist_id column. Retrying update without artist_id...")
@@ -1493,7 +1606,7 @@ class SupabaseApiClient {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error updating song: ${e.message}", e)
+            Log.e("GlassMusicBackend", "Error updating song: ${e.message}", e)
             Result.failure(e)
         }
     }
@@ -1637,28 +1750,81 @@ class SupabaseApiClient {
     }
 
     fun parseSongRequestFromJson(obj: JSONObject): SongRequest {
+        val id = obj.optString("id", "")
+        val songId = when {
+            obj.has("song_id") && !obj.isNull("song_id") && obj.optString("song_id").isNotBlank() -> obj.optString("song_id")
+            obj.has("songId") && !obj.isNull("songId") && obj.optString("songId").isNotBlank() -> obj.optString("songId")
+            else -> null
+        }
+        val songName = when {
+            obj.has("song_title") && !obj.isNull("song_title") && obj.optString("song_title").isNotBlank() -> obj.optString("song_title")
+            obj.has("song_name") && !obj.isNull("song_name") && obj.optString("song_name").isNotBlank() -> obj.optString("song_name")
+            obj.has("title") && !obj.isNull("title") && obj.optString("title").isNotBlank() -> obj.optString("title")
+            obj.has("name") && !obj.isNull("name") && obj.optString("name").isNotBlank() -> obj.optString("name")
+            obj.has("song") && !obj.isNull("song") && obj.optString("song").isNotBlank() -> obj.optString("song")
+            obj.has("track_name") && !obj.isNull("track_name") && obj.optString("track_name").isNotBlank() -> obj.optString("track_name")
+            else -> ""
+        }
+        val artistName = when {
+            obj.has("artist_name") && !obj.isNull("artist_name") && obj.optString("artist_name").isNotBlank() -> obj.optString("artist_name")
+            obj.has("artist") && !obj.isNull("artist") && obj.optString("artist").isNotBlank() -> obj.optString("artist")
+            obj.has("artist_title") && !obj.isNull("artist_title") && obj.optString("artist_title").isNotBlank() -> obj.optString("artist_title")
+            else -> ""
+        }
+        val message = when {
+            obj.has("message") && !obj.isNull("message") -> obj.optString("message")
+            obj.has("notes") && !obj.isNull("notes") -> obj.optString("notes")
+            obj.has("description") && !obj.isNull("description") -> obj.optString("description")
+            obj.has("details") && !obj.isNull("details") -> obj.optString("details")
+            obj.has("comment") && !obj.isNull("comment") -> obj.optString("comment")
+            else -> ""
+        }
+        val userId = when {
+            obj.has("user_id") && !obj.isNull("user_id") && obj.optString("user_id").isNotBlank() -> obj.optString("user_id")
+            obj.has("userId") && !obj.isNull("userId") && obj.optString("userId").isNotBlank() -> obj.optString("userId")
+            obj.has("user") && !obj.isNull("user") && obj.optString("user").isNotBlank() -> obj.optString("user")
+            else -> null
+        }
+        val userEmail = when {
+            obj.has("user_email") && !obj.isNull("user_email") && obj.optString("user_email").isNotBlank() -> obj.optString("user_email")
+            obj.has("email") && !obj.isNull("email") && obj.optString("email").isNotBlank() -> obj.optString("email")
+            obj.has("userEmail") && !obj.isNull("userEmail") && obj.optString("userEmail").isNotBlank() -> obj.optString("userEmail")
+            else -> null
+        }
+        val status = obj.optString("status", "pending")
+        val createdAt = obj.optString("created_at", "")
+        val coverUrl = when {
+            obj.has("cover_url") && !obj.isNull("cover_url") && obj.optString("cover_url").isNotBlank() -> obj.optString("cover_url")
+            obj.has("cover") && !obj.isNull("cover") && obj.optString("cover").isNotBlank() -> obj.optString("cover")
+            else -> null
+        }
+
         return SongRequest(
-            id = obj.optString("id", ""),
-            songName = obj.optString("song_name", ""),
-            artistName = obj.optString("artist_name", ""),
-            message = obj.optString("message", ""),
-            userId = if (obj.has("user_id") && !obj.isNull("user_id")) obj.optString("user_id") else null,
-            userEmail = if (obj.has("user_email") && !obj.isNull("user_email")) obj.optString("user_email") else null,
-            status = obj.optString("status", "pending"),
-            createdAt = obj.optString("created_at", "")
+            id = id,
+            songId = songId,
+            songName = songName,
+            artistName = artistName,
+            message = message,
+            userId = userId,
+            userEmail = userEmail,
+            status = status,
+            createdAt = createdAt,
+            coverUrl = coverUrl
         )
     }
 
     /**
      * Submits a user song request to Supabase public.song_requests table.
      * Open to all users: guests, signed-out, and signed-in.
+     * Accurately associates the requested song reference and metadata.
      */
     suspend fun submitSongRequest(
         songName: String,
         artistName: String,
         message: String,
         userId: String?,
-        userEmail: String?
+        userEmail: String?,
+        songId: String? = null
     ): Result<SongRequest> = withContext(Dispatchers.IO) {
         val baseUrl = SupabaseConfig.getSupabaseUrl().trimEnd('/')
         val anonKey = SupabaseConfig.getSupabaseAnonKey()
@@ -1666,65 +1832,127 @@ class SupabaseApiClient {
             return@withContext Result.failure(Exception("Supabase is not configured yet."))
         }
 
-        try {
-            val payload = JSONObject().apply {
-                put("song_name", songName.trim())
-                if (artistName.isNotBlank()) put("artist_name", artistName.trim())
-                if (message.isNotBlank()) put("message", message.trim())
-                if (!userId.isNullOrBlank()) put("user_id", userId.trim())
-                if (!userEmail.isNullOrBlank()) put("user_email", userEmail.trim())
+        val trimmedSong = songName.trim()
+        val trimmedArtist = artistName.trim()
+        val trimmedMsg = message.trim()
+        val trimmedUid = userId?.trim()
+        val trimmedEmail = userEmail?.trim()
+        val trimmedSongId = songId?.trim()?.takeIf { it.isNotBlank() }
+
+        // Candidate payload variations in priority order to adapt to verified schema column names
+        val candidatePayloads = mutableListOf<JSONObject>().apply {
+            // Variant 1: Exact live schema (song_title, artist_name, song_id, message, user_id, status)
+            add(JSONObject().apply {
+                put("song_title", trimmedSong)
+                if (trimmedArtist.isNotBlank()) put("artist_name", trimmedArtist)
+                if (!trimmedSongId.isNullOrBlank()) put("song_id", trimmedSongId)
+                if (trimmedMsg.isNotBlank()) put("message", trimmedMsg)
+                if (!trimmedUid.isNullOrBlank()) put("user_id", trimmedUid)
                 put("status", "pending")
-            }
-
-            val url = "$baseUrl/rest/v1/song_requests"
-            val request = Request.Builder()
-                .url(url)
-                .header("apikey", anonKey)
-                .header("Authorization", "Bearer $anonKey")
-                .header("Content-Type", "application/json")
-                .header("Prefer", "return=representation")
-                .post(payload.toString().toRequestBody(jsonMediaType))
-                .build()
-
-            httpClient.newCall(request).execute().use { response ->
-                val bodyStr = response.body?.string() ?: ""
-                if (response.isSuccessful) {
-                    if (bodyStr.startsWith("[")) {
-                        val arr = JSONArray(bodyStr)
-                        if (arr.length() > 0) {
-                            return@withContext Result.success(parseSongRequestFromJson(arr.getJSONObject(0)))
-                        }
-                    } else if (bodyStr.startsWith("{")) {
-                        return@withContext Result.success(parseSongRequestFromJson(JSONObject(bodyStr)))
-                    }
-                    val nowStr = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
-                    return@withContext Result.success(
-                        SongRequest(
-                            id = java.util.UUID.randomUUID().toString(),
-                            songName = songName.trim(),
-                            artistName = artistName.trim(),
-                            message = message.trim(),
-                            userId = userId,
-                            userEmail = userEmail,
-                            status = "pending",
-                            createdAt = nowStr
-                        )
-                    )
-                } else {
-                    Log.e(TAG, "submitSongRequest failed: HTTP ${response.code} $bodyStr")
-                    val errorMsg = try {
-                        val obj = JSONObject(bodyStr)
-                        obj.optString("message", "Error ${response.code}: $bodyStr")
-                    } catch (_: Throwable) {
-                        "Error ${response.code}: $bodyStr"
-                    }
-                    Result.failure(Exception(errorMsg))
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "submitSongRequest error: ${e.message}", e)
-            Result.failure(e)
+            })
+            // Variant 2: song_title & artist_name with song_id without user_id
+            add(JSONObject().apply {
+                put("song_title", trimmedSong)
+                if (trimmedArtist.isNotBlank()) put("artist_name", trimmedArtist)
+                if (!trimmedSongId.isNullOrBlank()) put("song_id", trimmedSongId)
+                if (trimmedMsg.isNotBlank()) put("message", trimmedMsg)
+                put("status", "pending")
+            })
+            // Variant 3: Extended schema (song_name, song_title, artist_name, user_email)
+            add(JSONObject().apply {
+                put("song_title", trimmedSong)
+                put("song_name", trimmedSong)
+                if (trimmedArtist.isNotBlank()) put("artist_name", trimmedArtist)
+                if (!trimmedSongId.isNullOrBlank()) put("song_id", trimmedSongId)
+                if (trimmedMsg.isNotBlank()) put("message", trimmedMsg)
+                if (!trimmedUid.isNullOrBlank()) put("user_id", trimmedUid)
+                if (!trimmedEmail.isNullOrBlank()) put("user_email", trimmedEmail)
+                put("status", "pending")
+            })
+            // Variant 4: Standard title & artist
+            add(JSONObject().apply {
+                put("title", trimmedSong)
+                if (trimmedArtist.isNotBlank()) put("artist", trimmedArtist)
+                if (!trimmedSongId.isNullOrBlank()) put("song_id", trimmedSongId)
+                if (trimmedMsg.isNotBlank()) put("message", trimmedMsg)
+                if (!trimmedUid.isNullOrBlank()) put("user_id", trimmedUid)
+                put("status", "pending")
+            })
+            // Variant 5: Minimal song_title only
+            add(JSONObject().apply {
+                put("song_title", trimmedSong)
+                if (trimmedArtist.isNotBlank()) put("artist_name", trimmedArtist)
+                if (!trimmedSongId.isNullOrBlank()) put("song_id", trimmedSongId)
+                put("status", "pending")
+            })
         }
+
+        var lastErrorMsg: String? = null
+        for (payload in candidatePayloads) {
+            try {
+                val url = "$baseUrl/rest/v1/song_requests"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("apikey", anonKey)
+                    .header("Authorization", "Bearer $anonKey")
+                    .header("Content-Type", "application/json")
+                    .header("Prefer", "return=representation")
+                    .post(payload.toString().toRequestBody(jsonMediaType))
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string() ?: ""
+                    if (response.isSuccessful) {
+                        if (bodyStr.startsWith("[")) {
+                            val arr = JSONArray(bodyStr)
+                            if (arr.length() > 0) {
+                                return@withContext Result.success(parseSongRequestFromJson(arr.getJSONObject(0)))
+                            }
+                        } else if (bodyStr.startsWith("{")) {
+                            return@withContext Result.success(parseSongRequestFromJson(JSONObject(bodyStr)))
+                        }
+                        val nowStr = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
+                        return@withContext Result.success(
+                            SongRequest(
+                                id = java.util.UUID.randomUUID().toString(),
+                                songId = trimmedSongId,
+                                songName = trimmedSong,
+                                artistName = trimmedArtist,
+                                message = trimmedMsg,
+                                userId = trimmedUid,
+                                userEmail = trimmedEmail,
+                                status = "pending",
+                                createdAt = nowStr
+                            )
+                        )
+                    }
+
+                    // If it's a column schema error (PGRST204 or column not found), seamlessly try next candidate
+                    val isSchemaError = response.code == 400 && (bodyStr.contains("PGRST204") || bodyStr.contains("Could not find the") || bodyStr.contains("schema cache"))
+                    if (isSchemaError) {
+                        Log.w(TAG, "submitSongRequest schema mismatch with payload keys ${payload.names()}, trying next schema variation...")
+                        lastErrorMsg = bodyStr
+                        return@use
+                    } else {
+                        Log.e(TAG, "submitSongRequest failed: HTTP ${response.code} $bodyStr")
+                        val errorMsg = try {
+                            val obj = JSONObject(bodyStr)
+                            obj.optString("message", "Error ${response.code}: $bodyStr")
+                        } catch (_: Throwable) {
+                            "Error ${response.code}: $bodyStr"
+                        }
+                        lastErrorMsg = errorMsg
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "submitSongRequest candidate payload failed: ${e.message}")
+                lastErrorMsg = e.message
+            }
+        }
+
+        val finalError = lastErrorMsg ?: "Failed to submit song request to Supabase"
+        Log.e(TAG, "All candidate payloads for submitSongRequest failed: $finalError")
+        Result.failure(Exception(finalError))
     }
 
     /**
@@ -1747,15 +1975,10 @@ class SupabaseApiClient {
         }
 
         try {
-            val queryParams = StringBuilder("select=*&order=created_at.desc")
+            val queryParams = StringBuilder("select=*&order=created_at.desc&limit=150")
             if (!filterStatus.isNullOrBlank() && !filterStatus.equals("all", ignoreCase = true)) {
                 queryParams.append("&status=eq.${filterStatus.trim().lowercase()}")
             }
-            if (!searchQuery.isNullOrBlank()) {
-                val encoded = java.net.URLEncoder.encode(searchQuery.trim(), "UTF-8")
-                queryParams.append("&or=(song_name.ilike.*$encoded*,artist_name.ilike.*$encoded*,user_email.ilike.*$encoded*)")
-            }
-            queryParams.append("&limit=100")
 
             val url = "$baseUrl/rest/v1/song_requests?$queryParams"
             val effectiveToken = firebaseIdToken ?: adminCheck.getOrNull()
@@ -1779,7 +2002,21 @@ class SupabaseApiClient {
                 for (i in 0 until jsonArray.length()) {
                     list.add(parseSongRequestFromJson(jsonArray.getJSONObject(i)))
                 }
-                Result.success(list)
+
+                // In-memory filter for searchQuery to guarantee compatibility across all column naming variants
+                val filtered = if (!searchQuery.isNullOrBlank()) {
+                    val query = searchQuery.trim()
+                    list.filter { req ->
+                        req.songName.contains(query, ignoreCase = true) ||
+                        req.artistName.contains(query, ignoreCase = true) ||
+                        (req.userEmail?.contains(query, ignoreCase = true) == true) ||
+                        req.message.contains(query, ignoreCase = true)
+                    }
+                } else {
+                    list
+                }
+
+                Result.success(filtered)
             }
         } catch (e: Exception) {
             Log.e(TAG, "fetchSongRequests error: ${e.message}", e)

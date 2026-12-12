@@ -43,7 +43,13 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,6 +57,8 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.zIndex
@@ -60,6 +68,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -67,12 +76,16 @@ import androidx.compose.ui.graphics.asComposeRenderEffect
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import coil.compose.AsyncImage
@@ -86,12 +99,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.IntOffset
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.data.LyricsUiState
 import com.example.data.PlaylistEntity
 import com.example.data.Song
 import com.example.player.MusicService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.coroutines.cancellation.CancellationException
 import java.io.File
 import java.util.*
 import androidx.compose.ui.composed
@@ -100,8 +118,10 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.TextStyle
@@ -109,6 +129,10 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.unit.Velocity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -116,188 +140,9 @@ import kotlin.math.sin
 
 val LocalAmbientAccentColor = compositionLocalOf { Color(0xFF7C3AED) }
 
-enum class GlassLevel {
-    PRIMARY,    // Large major cards & containers
-    SECONDARY,  // Smaller controls, chips, secondary cards
-    FLOATING    // Floating dock, mini player, search bars, modals
-}
-
-private val topEdgeRefractionBrush = Brush.horizontalGradient(
-    colors = listOf(
-        Color.White.copy(alpha = 0.03f),
-        Color.White.copy(alpha = 0.10f),
-        Color.White.copy(alpha = 0.10f),
-        Color.White.copy(alpha = 0.03f)
-    )
-)
-
-private val blurEffectCache = HashMap<Float, androidx.compose.ui.graphics.RenderEffect?>()
-private val dominantGradientCache = java.util.Collections.synchronizedMap(HashMap<Int, Triple<Color, Color, Color>>())
-
-private data class GlassDepthParams(
-    val baseColor: Color,
-    val topHighlightAlpha: Float,
-    val topBorderAlpha: Float,
-    val sideBorderAlpha: Float,
-    val bottomBorderAlpha: Float,
-    val bottomShadowAlpha: Float,
-    val shadowElevation: Dp,
-    val ambientGlowAlpha: Float,
-    val spotShadowAlpha: Float
-)
-
-/**
- * High-end Liquid Glass modifier with clean translucent dark glass material,
- * micro shadows, subtle inner top-left specular highlights, and physical edge refraction depth.
- */
-fun Modifier.liquidGlass(
-    cornerRadius: Dp = 24.dp,
-    borderWidth: Dp = 0.75.dp,
-    alpha: Float = 0.08f,
-    level: GlassLevel = GlassLevel.PRIMARY,
-    tintColor: Color = Color.White
-): Modifier = composed {
-    val ambientAccent = LocalAmbientAccentColor.current
-
-    val params = when (level) {
-        GlassLevel.PRIMARY -> GlassDepthParams(
-            baseColor = if (tintColor == Color.White) Color(0xFF111425).copy(alpha = alpha) else tintColor.copy(alpha = alpha),
-            topHighlightAlpha = 0.07f,
-            topBorderAlpha = 0.18f,
-            sideBorderAlpha = 0.08f,
-            bottomBorderAlpha = 0.02f,
-            bottomShadowAlpha = 0.03f,
-            shadowElevation = 8.dp,
-            ambientGlowAlpha = 0.12f,
-            spotShadowAlpha = 0.22f
-        )
-        GlassLevel.SECONDARY -> GlassDepthParams(
-            baseColor = if (tintColor == Color.White) Color(0xFF13172B).copy(alpha = alpha) else tintColor.copy(alpha = alpha),
-            topHighlightAlpha = 0.10f,
-            topBorderAlpha = 0.22f,
-            sideBorderAlpha = 0.09f,
-            bottomBorderAlpha = 0.03f,
-            bottomShadowAlpha = 0.04f,
-            shadowElevation = 5.dp,
-            ambientGlowAlpha = 0.16f,
-            spotShadowAlpha = 0.26f
-        )
-        GlassLevel.FLOATING -> GlassDepthParams(
-            baseColor = if (tintColor == Color.White) Color(0xFF140A1E).copy(alpha = alpha) else tintColor.copy(alpha = alpha),
-            topHighlightAlpha = 0.14f,
-            topBorderAlpha = 0.28f,
-            sideBorderAlpha = 0.12f,
-            bottomBorderAlpha = 0.04f,
-            bottomShadowAlpha = 0.06f,
-            shadowElevation = 16.dp,
-            ambientGlowAlpha = 0.24f,
-            spotShadowAlpha = 0.36f
-        )
-    }
-
-    val dynamicAmbientShadow = if (tintColor != Color.White) {
-        tintColor.copy(alpha = params.ambientGlowAlpha)
-    } else {
-        ambientAccent.copy(alpha = params.ambientGlowAlpha)
-    }
-
-    this
-        .shadow(
-            elevation = params.shadowElevation,
-            shape = RoundedCornerShape(cornerRadius),
-            ambientColor = dynamicAmbientShadow,
-            spotColor = Color.Black.copy(alpha = params.spotShadowAlpha)
-        )
-        .background(
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = params.topHighlightAlpha),
-                    params.baseColor,
-                    params.baseColor
-                )
-            ),
-            shape = RoundedCornerShape(cornerRadius)
-        )
-        .border(
-            width = borderWidth,
-            brush = Brush.linearGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = params.topBorderAlpha),
-                    Color.White.copy(alpha = params.sideBorderAlpha),
-                    Color.White.copy(alpha = params.bottomBorderAlpha)
-                ),
-                start = Offset(0f, 0f),
-                end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)
-            ),
-            shape = RoundedCornerShape(cornerRadius)
-        )
-        .drawWithContent {
-            drawContent()
-            val r = cornerRadius.toPx()
-            val w = size.width
-            val h = size.height
-            if (w > 0 && h > 0) {
-                val corner = r.coerceAtMost(minOf(w, h) / 2f)
-                val inset = 1f
-
-                // 1. Physical Glass Thickness: Top-edge specular refraction arc
-                val topEdgePath = Path().apply {
-                    moveTo(inset, corner)
-                    quadraticBezierTo(inset, inset, corner, inset)
-                    lineTo(w - corner, inset)
-                    quadraticBezierTo(w - inset, inset, w - inset, corner)
-                }
-                drawPath(
-                    path = topEdgePath,
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = params.topBorderAlpha * 0.25f),
-                            Color.White.copy(alpha = params.topBorderAlpha * 0.85f),
-                            Color.White.copy(alpha = params.topBorderAlpha * 0.85f),
-                            Color.White.copy(alpha = params.topBorderAlpha * 0.20f)
-                        ),
-                        startX = 0f,
-                        endX = w
-                    ),
-                    style = Stroke(width = 1.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                // 2. Subtle Inner Highlight: Light physically hitting upper/upper-left and softly feathering inward
-                val highlightHeight = (h * 0.38f).coerceAtMost(52.dp.toPx())
-                if (highlightHeight > 0) {
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = params.topHighlightAlpha),
-                                Color.White.copy(alpha = params.topHighlightAlpha * 0.30f),
-                                Color.Transparent
-                            ),
-                            start = Offset(0f, 0f),
-                            end = Offset(w * 0.5f, highlightHeight)
-                        ),
-                        size = androidx.compose.ui.geometry.Size(w, highlightHeight)
-                    )
-                }
-
-                // 3. Subtle Bottom Glass Edge Shadow: Simulates light absorption and physical depth at lower bevel
-                val bottomDepthHeight = (h * 0.18f).coerceAtMost(22.dp.toPx())
-                if (bottomDepthHeight > 0) {
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = params.bottomShadowAlpha)
-                            ),
-                            startY = h - bottomDepthHeight,
-                            endY = h
-                        ),
-                        topLeft = Offset(0f, h - bottomDepthHeight),
-                        size = androidx.compose.ui.geometry.Size(w, bottomDepthHeight)
-                    )
-                }
-            }
-        }
-}
+private val blurEffectCache = java.util.concurrent.ConcurrentHashMap<Float, androidx.compose.ui.graphics.RenderEffect>()
+private val dominantGradientCache = android.util.LruCache<Int, Triple<Color, Color, Color>>(128)
+private val revealedEntranceKeys = android.util.LruCache<String, Boolean>(512)
 
 /**
  * Premium 3D Liquid Glass Container composable with subtle top-edge inner white refraction border.
@@ -334,18 +179,16 @@ fun Modifier.pressScaleEffect(
     var isPressed by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
         targetValue = if (isPressed) pressedScale else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
+        animationSpec = if (isPressed) GestureSprings.TactilePressIn else GestureSprings.TactilePressOut,
         label = "press_scale"
     )
     val alpha by animateFloatAsState(
         targetValue = if (isPressed) pressedAlpha else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
+        animationSpec = if (isPressed) {
+            spring(dampingRatio = 0.92f, stiffness = 750f)
+        } else {
+            spring(dampingRatio = 0.90f, stiffness = 480f)
+        },
         label = "press_alpha"
     )
     this
@@ -376,21 +219,21 @@ fun Modifier.staggeredEntranceEffect(
     offsetY: Dp = 14.dp,
     key: Any? = null
 ): Modifier = composed {
-    val triggerKey = key ?: remember(index) { "stagger_anim_$index" }
+    val triggerKey = remember(key, index) { (key ?: "stagger_anim_$index").toString() }
+    val alreadyRevealed = remember(triggerKey) { revealedEntranceKeys.get(triggerKey) == true }
+    if (alreadyRevealed) {
+        return@composed this
+    }
+
     var hasEnteredViewport by remember(triggerKey) { mutableStateOf(false) }
 
     val animAlpha = remember(triggerKey) { Animatable(0f) }
     val animTranslationY = remember(triggerKey) { Animatable(offsetY.value) }
     val animScale = remember(triggerKey) { Animatable(0.985f) }
 
-    DisposableEffect(triggerKey) {
-        onDispose {
-            hasEnteredViewport = false
-        }
-    }
-
     LaunchedEffect(triggerKey, hasEnteredViewport) {
         if (!hasEnteredViewport) return@LaunchedEffect
+        revealedEntranceKeys.put(triggerKey, true)
 
         animAlpha.snapTo(0f)
         animTranslationY.snapTo(offsetY.value)
@@ -433,14 +276,14 @@ fun Modifier.staggeredEntranceEffect(
 // --- Custom Blur Modifier for Glass Backdrop ---
 fun Modifier.dynamicBlur(radius: Float = 30f): Modifier = this.then(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        val effect = blurEffectCache.getOrPut(radius) {
-            try {
-                android.graphics.RenderEffect.createBlurEffect(
-                    radius, radius, android.graphics.Shader.TileMode.CLAMP
-                ).asComposeRenderEffect()
-            } catch (e: Exception) {
-                null
+        val effect = blurEffectCache[radius] ?: try {
+            android.graphics.RenderEffect.createBlurEffect(
+                radius, radius, android.graphics.Shader.TileMode.CLAMP
+            ).asComposeRenderEffect().also { created ->
+                blurEffectCache.putIfAbsent(radius, created)
             }
+        } catch (e: Exception) {
+            null
         }
         if (effect != null) {
             Modifier.graphicsLayer {
@@ -473,7 +316,7 @@ fun rememberDominantGradient(
     LaunchedEffect(artworkBytes) {
         if (artworkBytes != null) {
             val cacheKey = artworkBytes.size xor (artworkBytes.firstOrNull()?.toInt() ?: 0) xor ((artworkBytes.lastOrNull()?.toInt() ?: 0) shl 8)
-            val cached = dominantGradientCache[cacheKey]
+            val cached = dominantGradientCache.get(cacheKey)
             if (cached != null) {
                 primaryColor = cached.first
                 secondaryColor = cached.second
@@ -483,7 +326,18 @@ fun rememberDominantGradient(
 
             withContext(Dispatchers.Default) {
                 try {
-                    val bitmap = BitmapFactory.decodeByteArray(artworkBytes, 0, artworkBytes.size)
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(artworkBytes, 0, artworkBytes.size, boundsOpts)
+                    var sampleSize = 1
+                    val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+                    while (maxDim / (sampleSize * 2) >= 64) {
+                        sampleSize *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    val bitmap = BitmapFactory.decodeByteArray(artworkBytes, 0, artworkBytes.size, decodeOpts)
                     if (bitmap != null) {
                         // Color Bucket Clustering
                         val scaled = Bitmap.createScaledBitmap(bitmap, 32, 32, false)
@@ -565,7 +419,7 @@ fun rememberDominantGradient(
                         bitmap.recycle()
                         
                         val result = Triple(domColor, secColor, tertColor)
-                        dominantGradientCache[cacheKey] = result
+                        dominantGradientCache.put(cacheKey, result)
                         primaryColor = domColor
                         secondaryColor = secColor
                         tertiaryColor = tertColor
@@ -654,33 +508,40 @@ fun SongArtwork(
     song: Song,
     viewModel: MusicViewModel,
     modifier: Modifier = Modifier,
-    placeholderFontSize: TextUnit = 20.sp
+    placeholderFontSize: TextUnit = 20.sp,
+    crossfadeDurationMs: Int = 0
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val rawCoverUrl = song.coverUrl ?: song.artworkUri
-    val resolvedCoverUrl = remember(song) {
-        AudioSourceResolver.resolveArtworkUri(song) ?: rawCoverUrl
+    val context = LocalContext.current
+    val resolvedCoverUrl = remember(song.id, song.artworkUri, song.path) {
+        val rawCoverUrl = song.coverUrl ?: song.artworkUri
+        val res = AudioSourceResolver.resolveArtworkUri(song) ?: rawCoverUrl
+        if (!res.isNullOrBlank() && !res.equals("null", ignoreCase = true)) {
+            AudioSourceResolver.sanitizeArtworkUrl(res)
+        } else {
+            null
+        }
     }
 
     if (!resolvedCoverUrl.isNullOrBlank() && !resolvedCoverUrl.equals("null", ignoreCase = true)) {
-        var isImageError by remember(resolvedCoverUrl) { mutableStateOf(false) }
+        val isImageErrorState = remember(resolvedCoverUrl) { mutableStateOf(false) }
 
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
-            if (!isImageError) {
-                AsyncImage(
-                    model = coil.request.ImageRequest.Builder(context)
+            if (!isImageErrorState.value) {
+                val imageRequest = remember(resolvedCoverUrl, crossfadeDurationMs, context) {
+                    coil.request.ImageRequest.Builder(context)
                         .data(resolvedCoverUrl)
-                        .crossfade(true)
+                        .apply {
+                            if (crossfadeDurationMs > 0) crossfade(crossfadeDurationMs) else crossfade(false)
+                        }
                         .listener(
-                            onSuccess = { _, _ ->
-                                Log.d("SongArtwork", "[COVER]\ncover URL: $resolvedCoverUrl\nload status: success\nerror: none")
-                            },
-                            onError = { _, result ->
-                                Log.e("SongArtwork", "[COVER]\ncover URL: $resolvedCoverUrl\nload status: failed\nerror: ${result.throwable.message}")
-                                isImageError = true
+                            onError = { _, _ ->
+                                isImageErrorState.value = true
                             }
                         )
-                        .build(),
+                        .build()
+                }
+                AsyncImage(
+                    model = imageRequest,
                     contentDescription = "Album Artwork for ${song.title}",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -697,11 +558,17 @@ fun SongArtwork(
         return
     }
 
-    var artworkBytes by remember(song.path) { mutableStateOf<ByteArray?>(null) }
-    var isLoading by remember(song.path) { mutableStateOf(!song.isOnline) }
+    val cachedBytes = remember(song.path, song.artworkUri) {
+        if (!song.isOnline) viewModel.getCachedArtworkFast(song.path) else null
+    }
+    val knownMissing = remember(song.path, song.artworkUri) {
+        !song.isOnline && cachedBytes == null && viewModel.isArtworkKnownMissing(song.path)
+    }
+    var artworkBytes by remember(song.path, song.artworkUri) { mutableStateOf(cachedBytes) }
+    var isLoading by remember(song.path, song.artworkUri) { mutableStateOf(!song.isOnline && cachedBytes == null && !knownMissing) }
 
-    LaunchedEffect(song.path) {
-        if (!song.isOnline) {
+    LaunchedEffect(song.path, song.artworkUri) {
+        if (!song.isOnline && artworkBytes == null && !knownMissing) {
             isLoading = true
             artworkBytes = viewModel.getSongArtwork(song.path)
             isLoading = false
@@ -709,34 +576,71 @@ fun SongArtwork(
     }
 
     Box(modifier = modifier) {
-        Crossfade(
-            targetState = artworkBytes to isLoading,
-            animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
-            label = "song_artwork_crossfade",
-            modifier = Modifier.fillMaxSize()
-        ) { (bytes, loading) ->
-            if (bytes != null) {
-                AsyncImage(
-                    model = bytes,
-                    contentDescription = "Album Artwork",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else if (!loading) {
-                UniqueSongPlaceholder(
-                    title = song.title,
-                    artist = song.artist,
-                    modifier = Modifier.fillMaxSize(),
-                    fontSize = placeholderFontSize
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.White.copy(alpha = 0.05f))
+        if (crossfadeDurationMs > 0) {
+            Crossfade(
+                targetState = artworkBytes to isLoading,
+                animationSpec = tween(durationMillis = crossfadeDurationMs, easing = FastOutSlowInEasing),
+                label = "song_artwork_crossfade",
+                modifier = Modifier.fillMaxSize()
+            ) { (bytes, loading) ->
+                SongArtworkByteContent(
+                    bytes = bytes,
+                    loading = loading,
+                    song = song,
+                    crossfadeDurationMs = crossfadeDurationMs,
+                    placeholderFontSize = placeholderFontSize
                 )
             }
+        } else {
+            SongArtworkByteContent(
+                bytes = artworkBytes,
+                loading = isLoading,
+                song = song,
+                crossfadeDurationMs = 0,
+                placeholderFontSize = placeholderFontSize
+            )
         }
+    }
+}
+
+@Composable
+private fun SongArtworkByteContent(
+    bytes: ByteArray?,
+    loading: Boolean,
+    song: Song,
+    crossfadeDurationMs: Int,
+    placeholderFontSize: TextUnit
+) {
+    if (bytes != null) {
+        val context = LocalContext.current
+        val localRequest = remember(bytes.size, song.path, crossfadeDurationMs, context) {
+            coil.request.ImageRequest.Builder(context)
+                .data(bytes)
+                .memoryCacheKey("embedded_${song.path}_${bytes.size}")
+                .apply {
+                    if (crossfadeDurationMs > 0) crossfade(crossfadeDurationMs) else crossfade(false)
+                }
+                .build()
+        }
+        AsyncImage(
+            model = localRequest,
+            contentDescription = "Album Artwork for ${song.title}",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    } else if (!loading) {
+        UniqueSongPlaceholder(
+            title = song.title,
+            artist = song.artist,
+            modifier = Modifier.fillMaxSize(),
+            fontSize = placeholderFontSize
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.White.copy(alpha = 0.05f))
+        )
     }
 }
 
@@ -744,12 +648,14 @@ fun SongArtwork(
 @Composable
 fun MusicAppUI(viewModel: MusicViewModel) {
     val context = LocalContext.current
-    val currentScreen by viewModel.currentScreen.collectAsState()
-    val artworkColor by viewModel.artworkColor.collectAsState()
-    val currentSong by viewModel.playbackManager.currentSong.collectAsState()
+    val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
+    val isSearchActive by viewModel.isSearchActive.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val artworkColor by viewModel.artworkColor.collectAsStateWithLifecycle()
+    val currentSong by viewModel.playbackManager.currentSong.collectAsStateWithLifecycle()
     
     // Bottom Sheet Player state
-    var isPlayerSheetExpanded by remember { mutableStateOf(false) }
+    var isPlayerSheetExpanded by rememberSaveable { mutableStateOf(false) }
 
     // More actions sheet state
     var selectedSongForMenu by remember { mutableStateOf<Song?>(null) }
@@ -758,9 +664,62 @@ fun MusicAppUI(viewModel: MusicViewModel) {
     // User Profile and Auth bottom sheet states
     var showAuthSheet by remember { mutableStateOf(false) }
     var showProfileSheet by remember { mutableStateOf(false) }
-    val currentUser by viewModel.currentUser.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     
-    val selectedOnlineArtist by viewModel.selectedOnlineArtist.collectAsState()
+    val selectedOnlineArtist by viewModel.selectedOnlineArtist.collectAsStateWithLifecycle()
+    val wrappedPublicationStatus by viewModel.wrappedCoordinator.publicationStatus.collectAsStateWithLifecycle()
+    val isWrappedAvailable = wrappedPublicationStatus.isAnyWrappedAvailable
+    LaunchedEffect(currentScreen, isWrappedAvailable) {
+        if (currentScreen == "wrapped_history" && !isWrappedAvailable) {
+            viewModel.clearWrappedFromBackStack()
+        }
+    }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val uiCoroutineScope = rememberCoroutineScope()
+    var isExitArmed by remember { mutableStateOf(false) }
+    var exitResetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    val pendingOpenPlayerFromDeepLink by viewModel.pendingOpenPlayerFromDeepLink.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingOpenPlayerFromDeepLink) {
+        if (pendingOpenPlayerFromDeepLink != null) {
+            isPlayerSheetExpanded = true
+            viewModel.consumePendingOpenPlayerFromDeepLink()
+        }
+    }
+
+    val deepLinkFallbackMessage by viewModel.deepLinkFallbackMessage.collectAsStateWithLifecycle()
+    LaunchedEffect(deepLinkFallbackMessage) {
+        val msg = deepLinkFallbackMessage
+        if (!msg.isNullOrBlank()) {
+            viewModel.consumeDeepLinkFallbackMessage()
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                message = msg,
+                duration = SnackbarDuration.Long
+            )
+        }
+    }
+
+    val disarmExitPrompt: () -> Unit = {
+        exitResetJob?.cancel()
+        exitResetJob = null
+        isExitArmed = false
+        snackbarHostState.currentSnackbarData?.dismiss()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                disarmExitPrompt()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val onMoreClickAction: (Song) -> Unit = { song ->
         selectedSongForMenu = song
@@ -773,10 +732,10 @@ fun MusicAppUI(viewModel: MusicViewModel) {
         context.startService(intent)
     }
 
-    // Permission handling
+    // Audio Storage permission handling (kept separate from POST_NOTIFICATIONS so notification denial never blocks playback)
     var permissionsGranted by remember { mutableStateOf(false) }
     val requiredPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        arrayOf(Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+        arrayOf(Manifest.permission.READ_MEDIA_AUDIO)
     } else {
         arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
@@ -785,15 +744,41 @@ fun MusicAppUI(viewModel: MusicViewModel) {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        Log.i("GlassMusicFCM", "POST_NOTIFICATIONS permission result: granted=$isGranted")
+        if (isGranted) {
+            com.example.firebase.AdminNotificationManager.subscribeToUpdatesTopic(context, force = true)
+        }
+    }
+
+    val requestNotificationPermissionOnce: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val alreadyGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            Log.d("GlassMusicFCM", "Notification permission check (API ${Build.VERSION.SDK_INT}): granted=$alreadyGranted")
+            if (!alreadyGranted && !com.example.firebase.NotificationPermissionPrefs.hasPrompted(context)) {
+                com.example.firebase.NotificationPermissionPrefs.markPrompted(context)
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         permissionsGranted = results.values.all { it }
+        requestNotificationPermissionOnce()
     }
 
     LaunchedEffect(Unit) {
         if (!permissionsGranted) {
             launcher.launch(requiredPermissions)
+        } else {
+            requestNotificationPermissionOnce()
         }
     }
 
@@ -929,141 +914,47 @@ fun MusicAppUI(viewModel: MusicViewModel) {
         )
     }
 
-    val artworkColorSecondary by viewModel.artworkColorSecondary.collectAsState()
-    val artworkColorTertiary by viewModel.artworkColorTertiary.collectAsState()
+    val artworkColorSecondary by viewModel.artworkColorSecondary.collectAsStateWithLifecycle()
+    val artworkColorTertiary by viewModel.artworkColorTertiary.collectAsStateWithLifecycle()
+    val isWrappedStoryVisible by viewModel.wrappedCoordinator.isStoryVisible.collectAsStateWithLifecycle()
 
-    // Animated Ambient Background Colors with slower, fluid interpolation
-    val ambientTransitionSpec = tween<Color>(
-        durationMillis = 2400,
-        easing = FastOutSlowInEasing
-    )
+    val ambientBackdropState = rememberLiquidGlassBackdropState()
+    val contentBackdropState = rememberLiquidGlassBackdropState()
 
-    val animatedBgColorPrimary by animateColorAsState(
-        targetValue = artworkColor,
-        animationSpec = ambientTransitionSpec,
-        label = "animated_color_primary"
-    )
-    val animatedBgColorSecondary by animateColorAsState(
-        targetValue = artworkColorSecondary,
-        animationSpec = ambientTransitionSpec,
-        label = "animated_color_secondary"
-    )
-    val animatedBgColorTertiary by animateColorAsState(
-        targetValue = artworkColorTertiary,
-        animationSpec = ambientTransitionSpec,
-        label = "animated_color_tertiary"
-    )
-
-    CompositionLocalProvider(LocalAmbientAccentColor provides animatedBgColorPrimary) {
+    CompositionLocalProvider(
+        LocalAmbientAccentColor provides artworkColor,
+        LocalAmbientGlassBackdrop provides ambientBackdropState
+    ) {
         Box(
             modifier = Modifier.fillMaxSize()
         ) {
-            // Real-Time Dynamic Blurred Backdrop
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xFF020512))
-        ) {
-            val infiniteTransition = rememberInfiniteTransition(label = "liquid_bg")
-            
-            val blob1X by infiniteTransition.animateFloat(
-                initialValue = 0.1f,
-                targetValue = 0.35f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(12000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "blob1_x"
-            )
-            val blob1Y by infiniteTransition.animateFloat(
-                initialValue = 0.15f,
-                targetValue = 0.35f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(14000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "blob1_y"
-            )
-            
-            val blob2X by infiniteTransition.animateFloat(
-                initialValue = 0.9f,
-                targetValue = 0.65f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(16000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "blob2_x"
-            )
-            val blob2Y by infiniteTransition.animateFloat(
-                initialValue = 0.85f,
-                targetValue = 0.6f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(13000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "blob2_y"
-            )
-
-            val blob3X by infiniteTransition.animateFloat(
-                initialValue = 0.4f,
-                targetValue = 0.65f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(18000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "blob3_x"
-            )
-            val blob3Y by infiniteTransition.animateFloat(
-                initialValue = 0.6f,
-                targetValue = 0.3f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(15000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "blob3_y"
-            )
-
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .dynamicBlur(32f)
-            ) {
-                // Primary blob (subtle atmospheric ambient glow)
-                drawCircle(
-                    color = animatedBgColorPrimary.copy(alpha = 0.16f),
-                    radius = size.width * 0.70f,
-                    center = Offset(size.width * blob1X, size.height * blob1Y)
-                )
-                // Secondary blob
-                drawCircle(
-                    color = animatedBgColorSecondary.copy(alpha = 0.14f),
-                    radius = size.width * 0.65f,
-                    center = Offset(size.width * blob2X, size.height * blob2Y)
-                )
-                // Tertiary blob
-                drawCircle(
-                    color = animatedBgColorTertiary.copy(alpha = 0.12f),
-                    radius = size.width * 0.60f,
-                    center = Offset(size.width * blob3X, size.height * blob3Y)
-                )
-            }
-
-            // Dark luxury contrast overlay
+        if (!permissionsGranted) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xFF03050E).copy(alpha = 0.40f),
-                                Color(0xFF03050E).copy(alpha = 0.70f),
-                                Color(0xFF020308).copy(alpha = 0.92f)
+                    .liquidGlassBackdropSource(ambientBackdropState)
+                    .background(Color(0xFF020512))
+            ) {
+                LiquidAmbientBackdrop(
+                    isVisible = !isPlayerSheetExpanded,
+                    artworkColor = artworkColor,
+                    artworkColorSecondary = artworkColorSecondary,
+                    artworkColorTertiary = artworkColorTertiary
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xFF03050E).copy(alpha = 0.40f),
+                                    Color(0xFF03050E).copy(alpha = 0.70f),
+                                    Color(0xFF020308).copy(alpha = 0.92f)
+                                )
                             )
                         )
-                    )
-            )
-        }
-        if (!permissionsGranted) {
+                )
+            }
             PermissionPromptScreen {
                 launcher.launch(requiredPermissions)
             }
@@ -1075,8 +966,210 @@ fun MusicAppUI(viewModel: MusicViewModel) {
                 with(density) { bottomOverlayHeightPx.toDp() }
             }
 
-            // Main content scaffold
-            Column(modifier = Modifier.fillMaxSize()) {
+            // Disarm double-back exit if user navigates away or opens an overlay
+            LaunchedEffect(
+                currentScreen,
+                isPlayerSheetExpanded,
+                selectedOnlineArtist,
+                isSearchActive,
+                showActionSheet,
+                showAuthSheet,
+                showProfileSheet,
+                showSafInstructionDialog
+            ) {
+                if (
+                    currentScreen != NavigationBackStack.ROOT_ROUTE ||
+                    isPlayerSheetExpanded ||
+                    selectedOnlineArtist != null ||
+                    isSearchActive ||
+                    showActionSheet ||
+                    showAuthSheet ||
+                    showProfileSheet ||
+                    showSafInstructionDialog
+                ) {
+                    disarmExitPrompt()
+                }
+            }
+
+            // Root Home BackHandler (Lowest Priority): 1st press arms exit + shows Snackbar for 2s;
+            // while armed, disabled so 2nd press triggers native system predictive back / exit.
+            BackHandler(
+                enabled = currentScreen == NavigationBackStack.ROOT_ROUTE && !isExitArmed
+            ) {
+                isExitArmed = true
+                exitResetJob?.cancel()
+                exitResetJob = uiCoroutineScope.launch {
+                    delay(DoubleBackExitTracker.EXIT_CONFIRM_WINDOW_MS)
+                    isExitArmed = false
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                }
+                uiCoroutineScope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(
+                        message = "Press back again to exit",
+                        duration = SnackbarDuration.Indefinite
+                    )
+                }
+            }
+
+            var isPlaylistsDetailOpen by remember { mutableStateOf(false) }
+            var skipPlayerExitSlide by remember { mutableStateOf(false) }
+            val secondaryBackProgress = remember { Animatable(0f) }
+            var secondaryBackEdgeSign by remember { mutableFloatStateOf(1f) }
+
+            val topLevelTabs = GesturePhysics.TOP_LEVEL_TAB_ROUTES
+            val isOnTopLevelTab = currentScreen in topLevelTabs
+            val initialTabIndex = remember {
+                topLevelTabs.indexOf(currentScreen).let { if (it >= 0) it else 0 }
+            }
+            val pagerState = rememberPagerState(
+                initialPage = initialTabIndex,
+                pageCount = { topLevelTabs.size }
+            )
+            var programmaticTargetPage by remember { mutableStateOf<Int?>(null) }
+            val latestCurrentScreen by rememberUpdatedState(currentScreen)
+            val tabView = androidx.compose.ui.platform.LocalView.current
+
+            val tabScrollSpec = remember {
+                spring<Float>(
+                    dampingRatio = 0.92f,
+                    stiffness = 440f,
+                    visibilityThreshold = 0.001f
+                )
+            }
+
+            LaunchedEffect(isPlayerSheetExpanded) {
+                if (isPlayerSheetExpanded) {
+                    skipPlayerExitSlide = false
+                }
+            }
+
+            // Sync external route changes (Nav Bar taps, Back navigation, quick cards) -> HorizontalPager
+            LaunchedEffect(currentScreen) {
+                secondaryBackProgress.snapTo(0f)
+                if (currentScreen != "playlists") {
+                    isPlaylistsDetailOpen = false
+                }
+                val targetIndex = topLevelTabs.indexOf(currentScreen)
+                if (targetIndex >= 0) {
+                    val currentPage = pagerState.currentPage
+                    val needsMove = pagerState.settledPage != targetIndex ||
+                        (!pagerState.isScrollInProgress && abs(pagerState.currentPageOffsetFraction) > 0.001f)
+                    if (needsMove && !(pagerState.isScrollInProgress && programmaticTargetPage == null)) {
+                        programmaticTargetPage = targetIndex
+                        try {
+                            // Jump adjacent first for multi-tab clicks so distant tabs aren't cold-composed mid-flight
+                            if (abs(targetIndex - currentPage) > 1) {
+                                val adjacentPage = if (targetIndex > currentPage) targetIndex - 1 else targetIndex + 1
+                                pagerState.scrollToPage(adjacentPage)
+                            }
+                            pagerState.animateScrollToPage(
+                                page = targetIndex,
+                                animationSpec = tabScrollSpec
+                            )
+                        } finally {
+                            if (programmaticTargetPage == targetIndex) {
+                                programmaticTargetPage = null
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Sync user swipe commits -> ViewModel / NavigationBackStack (zero per-frame overhead)
+            LaunchedEffect(pagerState) {
+                var previousTargetPage = pagerState.currentPage
+                snapshotFlow {
+                    Triple(
+                        pagerState.settledPage,
+                        pagerState.isScrollInProgress,
+                        pagerState.targetPage
+                    )
+                }
+                    .distinctUntilChanged()
+                    .collect { (settledPage, isScrolling, targetPage) ->
+                        if (isScrolling && programmaticTargetPage == null && targetPage != previousTargetPage) {
+                            previousTargetPage = targetPage
+                            GestureHaptics.performThresholdDetent(tabView)
+                        } else if (!isScrolling) {
+                            previousTargetPage = settledPage
+                            if (programmaticTargetPage == null) {
+                                val targetRoute = topLevelTabs.getOrNull(settledPage) ?: return@collect
+                                val screenNow = latestCurrentScreen
+                                if (screenNow in topLevelTabs && screenNow != targetRoute) {
+                                    viewModel.setScreen(targetRoute)
+                                }
+                            }
+                        }
+                    }
+            }
+
+            // Secondary Screen PredictiveBackHandler: previews pop and pops actual navigation back stack
+            PredictiveBackHandler(enabled = currentScreen != NavigationBackStack.ROOT_ROUTE) { progress ->
+                try {
+                    progress.collect { backEvent ->
+                        secondaryBackEdgeSign = if (backEvent.swipeEdge == 1) -1f else 1f
+                        secondaryBackProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
+                    }
+                    secondaryBackProgress.snapTo(0f)
+                    viewModel.navigateBack()
+                } catch (e: CancellationException) {
+                    secondaryBackProgress.animateTo(
+                        targetValue = 0f,
+                        animationSpec = GestureSprings.PredictiveBackRecover
+                    )
+                    throw e
+                }
+            }
+
+            val isTabSwipeEnabled = isOnTopLevelTab &&
+                !isPlayerSheetExpanded &&
+                !isWrappedStoryVisible &&
+                selectedOnlineArtist == null &&
+                !isSearchActive &&
+                !showActionSheet &&
+                !showAuthSheet &&
+                !showProfileSheet &&
+                !showSafInstructionDialog &&
+                !isPlaylistsDetailOpen
+
+            val saveableStateHolder = rememberSaveableStateHolder()
+
+            // Captured Backdrop Layer: Ambient Backdrop + Scrollable Main Content + Artist Profile Overlay
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .liquidGlassBackdropSource(contentBackdropState)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .liquidGlassBackdropSource(ambientBackdropState)
+                        .background(Color(0xFF020512))
+                ) {
+                    LiquidAmbientBackdrop(
+                        isVisible = !isPlayerSheetExpanded,
+                        artworkColor = artworkColor,
+                        artworkColorSecondary = artworkColorSecondary,
+                        artworkColorTertiary = artworkColorTertiary
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color(0xFF03050E).copy(alpha = 0.40f),
+                                        Color(0xFF03050E).copy(alpha = 0.70f),
+                                        Color(0xFF020308).copy(alpha = 0.92f)
+                                    )
+                                )
+                            )
+                    )
+                }
+
+                // Main content scaffold
+                Column(modifier = Modifier.fillMaxSize()) {
                 // Header & search area
                 HeaderArea(
                     viewModel = viewModel,
@@ -1085,78 +1178,210 @@ fun MusicAppUI(viewModel: MusicViewModel) {
                     }
                 )
 
-                // Active content area
+                val pagerFlingBehavior = PagerDefaults.flingBehavior(
+                    state = pagerState,
+                    pagerSnapDistance = PagerSnapDistance.atMost(1),
+                    snapAnimationSpec = tabScrollSpec,
+                    snapPositionalThreshold = 0.25f
+                )
+
+                val pagerVisibilityAlpha by animateFloatAsState(
+                    targetValue = if (isOnTopLevelTab) 1f else 0f,
+                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                    label = "pager_visibility_alpha"
+                )
+
+                // Top-level HorizontalPager + Secondary Screen Overlay
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
+                        .graphicsLayer {
+                            val backP = secondaryBackProgress.value
+                            if (backP > 0f) {
+                                val backScale = 1f - (backP * 0.04f)
+                                val backTranslate = backP * 28.dp.toPx() * secondaryBackEdgeSign
+                                translationX = backTranslate
+                                scaleX = backScale
+                                scaleY = backScale
+                                alpha = 1f - (backP * 0.10f)
+                            }
+                        }
                 ) {
-                    val screenOrder = remember {
-                        listOf("home", "songs", "albums", "artists", "playlists", "folders", "settings", "hidden_songs", "song_request", "admin_upload", "admin_notifications", "admin_requests")
-                    }
-                    AnimatedContent(
-                        targetState = currentScreen,
-                        transitionSpec = {
-                            val initialIdx = screenOrder.indexOf(initialState).let { if (it >= 0) it else 0 }
-                            val targetIdx = screenOrder.indexOf(targetState).let { if (it >= 0) it else 0 }
-                            val direction = if (targetIdx >= initialIdx) 1 else -1
+                    // Keep top-level pager mounted with adjacent tabs pre-composed for zero-stutter 60/120fps swiping
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = pagerVisibilityAlpha
+                                if (pagerVisibilityAlpha < 1f) {
+                                    val s = 0.985f + (0.015f * pagerVisibilityAlpha)
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                            }
+                    ) {
+                        HorizontalPager(
+                            state = pagerState,
+                            beyondViewportPageCount = 1,
+                            userScrollEnabled = isTabSwipeEnabled,
+                            key = { index -> topLevelTabs[index] },
+                            flingBehavior = pagerFlingBehavior,
+                            modifier = Modifier.fillMaxSize()
+                        ) { pageIndex ->
+                            val tabRoute = topLevelTabs[pageIndex]
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                saveableStateHolder.SaveableStateProvider(key = tabRoute) {
+                                    when (tabRoute) {
+                                        "home" -> HomeScreen(
+                                            viewModel = viewModel,
+                                            onSongSelected = { isPlayerSheetExpanded = true },
+                                            onMoreClick = onMoreClickAction,
+                                            bottomPadding = bottomOverlayHeightDp,
+                                            onOpenAuth = { showAuthSheet = true }
+                                        )
+                                        "songs" -> SongsScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, onMoreClick = onMoreClickAction, bottomPadding = bottomOverlayHeightDp)
+                                        "albums" -> AlbumsScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, bottomPadding = bottomOverlayHeightDp)
+                                        "artists" -> ArtistsScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, bottomPadding = bottomOverlayHeightDp)
+                                        "playlists" -> PlaylistsScreen(
+                                            viewModel = viewModel,
+                                            onSongSelected = { isPlayerSheetExpanded = true },
+                                            bottomPadding = bottomOverlayHeightDp,
+                                            isTabActive = currentScreen == "playlists",
+                                            onNestedDetailStateChanged = { isNested -> isPlaylistsDetailOpen = isNested }
+                                        )
+                                    }
+                                }
+                            }
+                        }
 
-                            (slideInHorizontally(
-                                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                                initialOffsetX = { fullWidth -> (fullWidth * 0.08f * direction).toInt() }
-                            ) + fadeIn(
-                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
-                            ) + scaleIn(
-                                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                                initialScale = 0.985f
-                            )).togetherWith(
-                                slideOutHorizontally(
-                                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                                    targetOffsetX = { fullWidth -> (-fullWidth * 0.08f * direction).toInt() }
-                                ) + fadeOut(
-                                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
-                                ) + scaleOut(
-                                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                                    targetScale = 0.985f
+                        // Prevent background pager from intercepting touches while a secondary screen is active
+                        if (!isOnTopLevelTab) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(Unit) {
+                                        awaitPointerEventScope {
+                                            while (true) {
+                                                awaitPointerEvent().changes.forEach { it.consume() }
+                                            }
+                                        }
+                                    }
+                            )
+                        }
+                    }
+
+                    // Secondary routes (folders, settings, hidden_songs, song_request, admin_*)
+                    AnimatedContent(
+                        targetState = if (isOnTopLevelTab) null else currentScreen,
+                        transitionSpec = {
+                            if (targetState == null) {
+                                EnterTransition.None togetherWith (
+                                    slideOutHorizontally(
+                                        animationSpec = GestureSprings.TabNavigationSlide,
+                                        targetOffsetX = { fullWidth -> (fullWidth * 0.10f).toInt() }
+                                    ) + fadeOut(
+                                        animationSpec = tween(durationMillis = 150, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))
+                                    ) + scaleOut(
+                                        animationSpec = GestureSprings.TabNavigationScale,
+                                        targetScale = 0.985f
+                                    )
                                 )
-                            )
+                            } else {
+                                (slideInHorizontally(
+                                    animationSpec = GestureSprings.TabNavigationSlide,
+                                    initialOffsetX = { fullWidth -> (fullWidth * 0.10f).toInt() }
+                                ) + fadeIn(
+                                    animationSpec = tween(durationMillis = 200, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
+                                ) + scaleIn(
+                                    animationSpec = GestureSprings.TabNavigationScale,
+                                    initialScale = 0.985f
+                                )).togetherWith(
+                                    slideOutHorizontally(
+                                        animationSpec = GestureSprings.TabNavigationSlide,
+                                        targetOffsetX = { fullWidth -> (-fullWidth * 0.08f).toInt() }
+                                    ) + fadeOut(
+                                        animationSpec = tween(durationMillis = 150, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))
+                                    )
+                                )
+                            }
                         },
-                        label = "screen_transitions"
-                    ) { screen ->
-                        when (screen) {
-                            "home" -> HomeScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, onMoreClick = onMoreClickAction, bottomPadding = bottomOverlayHeightDp)
-                            "songs" -> SongsScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, onMoreClick = onMoreClickAction, bottomPadding = bottomOverlayHeightDp)
-                            "albums" -> AlbumsScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, bottomPadding = bottomOverlayHeightDp)
-                            "artists" -> ArtistsScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, bottomPadding = bottomOverlayHeightDp)
-                            "folders" -> FoldersScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, bottomPadding = bottomOverlayHeightDp)
-                            "playlists" -> PlaylistsScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, bottomPadding = bottomOverlayHeightDp)
-                            "settings" -> SettingsScreen(
-                                viewModel = viewModel,
-                                onOpenAuth = { showAuthSheet = true },
-                                onOpenProfile = { showProfileSheet = true },
-                                bottomPadding = bottomOverlayHeightDp
-                            )
-                            "hidden_songs" -> HiddenSongsScreen(viewModel, bottomPadding = bottomOverlayHeightDp)
-                            "song_request" -> SongRequestScreen(viewModel, bottomPadding = bottomOverlayHeightDp)
-                            "admin_upload" -> AdminUploadScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, initialTab = 0, bottomPadding = bottomOverlayHeightDp)
-                            "admin_notifications" -> AdminUploadScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, initialTab = 3, bottomPadding = bottomOverlayHeightDp)
-                            "admin_requests" -> AdminUploadScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, initialTab = 4, bottomPadding = bottomOverlayHeightDp)
+                        label = "secondary_screen_transitions"
+                    ) { secondaryRoute ->
+                        if (secondaryRoute != null) {
+                            saveableStateHolder.SaveableStateProvider(key = secondaryRoute) {
+                                when (secondaryRoute) {
+                                    "folders" -> FoldersScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, bottomPadding = bottomOverlayHeightDp)
+                                    "settings" -> SettingsScreen(
+                                        viewModel = viewModel,
+                                        onOpenAuth = { showAuthSheet = true },
+                                        onOpenProfile = { showProfileSheet = true },
+                                        bottomPadding = bottomOverlayHeightDp
+                                    )
+                                    "hidden_songs" -> HiddenSongsScreen(viewModel, bottomPadding = bottomOverlayHeightDp)
+                                    "song_request" -> SongRequestScreen(viewModel, bottomPadding = bottomOverlayHeightDp)
+                                    "admin_upload" -> AdminUploadScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, initialTab = 0, bottomPadding = bottomOverlayHeightDp)
+                                    "admin_notifications" -> AdminUploadScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, initialTab = 3, bottomPadding = bottomOverlayHeightDp)
+                                    "admin_requests" -> AdminUploadScreen(viewModel, onSongSelected = { isPlayerSheetExpanded = true }, initialTab = 4, bottomPadding = bottomOverlayHeightDp)
+                                    "wrapped_history" -> if (isWrappedAvailable) {
+                                        com.example.wrapped.ui.WrappedHistoryScreen(
+                                            viewModel = viewModel,
+                                            onBack = { viewModel.navigateBack() },
+                                            onOpenPlaylist = { viewModel.setScreen("playlists") },
+                                            bottomPadding = bottomOverlayHeightDp
+                                        )
+                                    } else {
+                                        LaunchedEffect(Unit) {
+                                            viewModel.clearWrappedFromBackStack()
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            // Global Search BackHandler: Closes active search before popping screen history
+            BackHandler(
+                enabled = (isSearchActive || searchQuery.isNotEmpty()) &&
+                    !isPlayerSheetExpanded &&
+                    selectedOnlineArtist == null
+            ) {
+                viewModel.closeSearch()
+            }
+
+            // Online Artist Profile Screen Overlay (below MiniPlayer/NavBar at zIndex 5f and below FullScreenPlayer)
+            if (selectedOnlineArtist != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(5f)
+                ) {
+                    ArtistProfileScreen(
+                        artist = selectedOnlineArtist!!,
+                        viewModel = viewModel,
+                        onBack = { viewModel.selectOnlineArtist(null) },
+                        onSongSelected = { isPlayerSheetExpanded = true },
+                        onMoreClick = onMoreClickAction,
+                        isBackEnabled = !isPlayerSheetExpanded
+                    )
+                }
+            }
+            } // End of contentBackdropState captured subtree
+
             // Bottom Overlay Container (Mini Player + Floating Navigation Bar)
+            CompositionLocalProvider(LocalContentGlassBackdrop provides contentBackdropState) {
             AnimatedVisibility(
                 visible = !isPlayerSheetExpanded,
                 enter = slideInVertically(
-                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                    initialOffsetY = { it }
-                ) + fadeIn(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)),
+                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 420f),
+                    initialOffsetY = { it / 3 }
+                ) + fadeIn(animationSpec = tween(durationMillis = 200, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))),
                 exit = slideOutVertically(
-                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                    targetOffsetY = { it }
-                ) + fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+                    animationSpec = tween(durationMillis = 210, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)),
+                    targetOffsetY = { it / 3 }
+                ) + fadeOut(animationSpec = tween(durationMillis = 160, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))),
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
@@ -1195,67 +1420,143 @@ fun MusicAppUI(viewModel: MusicViewModel) {
                         Spacer(modifier = Modifier.height(6.dp))
                     }
 
-                    // Floating Custom Navigation Bar
-                    FloatingNavigationBar(viewModel = viewModel)
+                    // Floating Custom Navigation Bar (1:1 GPU-tracked with pager swipe)
+                    FloatingNavigationBar(
+                        viewModel = viewModel,
+                        pagerProgressProvider = {
+                            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                                .coerceIn(0f, (topLevelTabs.size - 1).toFloat())
+                        }
+                    )
                 }
             }
+
+            // Elegant Exit Confirmation Snackbar positioned above bottom dock
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = bottomOverlayHeightDp + 12.dp, start = 24.dp, end = 24.dp)
+                    .zIndex(20f)
+            ) { data ->
+                Snackbar(
+                    shape = RoundedCornerShape(20.dp),
+                    containerColor = Color(0xFF14182B).copy(alpha = 0.94f),
+                    contentColor = Color.White,
+                    modifier = Modifier
+                        .widthIn(max = 320.dp)
+                        .border(
+                            width = 0.75.dp,
+                            color = Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(20.dp)
+                        )
+                        .testTag("exit_snackbar")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = data.visuals.message,
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+            } // End LocalContentGlassBackdrop for bottom overlay
 
             // Full Screen Player Sheet Overlay
             AnimatedVisibility(
                 visible = isPlayerSheetExpanded,
                 enter = slideInVertically(
                     initialOffsetY = { it },
-                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
-                ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)),
-                exit = slideOutVertically(
-                    targetOffsetY = { it },
-                    animationSpec = tween(260, easing = FastOutSlowInEasing)
-                ) + fadeOut(animationSpec = tween(200, easing = FastOutSlowInEasing)),
+                    animationSpec = GestureSprings.PlayerSheetExpand
+                ) + fadeIn(animationSpec = tween(200, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))),
+                exit = if (skipPlayerExitSlide) {
+                    fadeOut(animationSpec = tween(durationMillis = 36))
+                } else {
+                    slideOutVertically(
+                        targetOffsetY = { it },
+                        animationSpec = tween(280, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))
+                    ) + fadeOut(animationSpec = tween(210, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)))
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(100f)
             ) {
                 FullScreenPlayerScreen(
                     viewModel = viewModel,
-                    onMinimize = { isPlayerSheetExpanded = false }
+                    isExpanded = isPlayerSheetExpanded,
+                    onMinimize = {
+                        skipPlayerExitSlide = false
+                        isPlayerSheetExpanded = false
+                    },
+                    onInteractiveDismissComplete = {
+                        skipPlayerExitSlide = true
+                        isPlayerSheetExpanded = false
+                    }
                 )
             }
 
-            // More Actions Sheet Overlay
-            if (showActionSheet && selectedSongForMenu != null) {
-                SongMoreActionsSheet(
-                    song = selectedSongForMenu!!,
+            // Interactive 9:16 Glass Music Wrapped Story Overlay
+            AnimatedVisibility(
+                visible = isWrappedStoryVisible && isWrappedAvailable,
+                enter = fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)),
+                exit = fadeOut(animationSpec = tween(180, easing = FastOutSlowInEasing)),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(105f)
+            ) {
+                com.example.wrapped.ui.WrappedStoryScreen(
                     viewModel = viewModel,
-                    onDismiss = { showActionSheet = false }
+                    onDismiss = { viewModel.wrappedCoordinator.closeStory() },
+                    onOpenHistory = { viewModel.setScreen("wrapped_history") },
+                    onOpenAuth = { showAuthSheet = true },
+                    onPlaySong = { song, queue ->
+                        val idx = queue.indexOfFirst {
+                            (song.id.isNotBlank() && it.id == song.id) ||
+                                (song.path.isNotBlank() && it.path == song.path)
+                        }.coerceAtLeast(0)
+                        viewModel.playbackManager.setPlaybackOriginContext("wrapped")
+                        viewModel.playbackManager.setQueue(queue, idx, autoPlay = true)
+                    }
                 )
             }
 
-            // Authentication Sheet Overlay
-            if (showAuthSheet) {
-                AuthSheet(
-                    viewModel = viewModel,
-                    onDismiss = { showAuthSheet = false }
-                )
-            }
+            // Modal overlays run in separate Dialog windows — clear backdrop locals to prevent cross-window GraphicsLayer draws
+            CompositionLocalProvider(
+                LocalContentGlassBackdrop provides null,
+                LocalAmbientGlassBackdrop provides null
+            ) {
+                // More Actions Sheet Overlay
+                if (showActionSheet && selectedSongForMenu != null) {
+                    SongMoreActionsSheet(
+                        song = selectedSongForMenu!!,
+                        viewModel = viewModel,
+                        onDismiss = { showActionSheet = false }
+                    )
+                }
 
-            // User Profile Sheet Overlay
-            if (showProfileSheet && currentUser != null) {
-                UserProfileSheet(
-                    user = currentUser!!,
-                    viewModel = viewModel,
-                    onDismiss = { showProfileSheet = false }
-                )
-            }
+                // Authentication Sheet Overlay
+                if (showAuthSheet) {
+                    AuthSheet(
+                        viewModel = viewModel,
+                        onDismiss = { showAuthSheet = false }
+                    )
+                }
 
-            // Online Artist Profile Screen Overlay
-            if (selectedOnlineArtist != null) {
-                ArtistProfileScreen(
-                    artist = selectedOnlineArtist!!,
-                    viewModel = viewModel,
-                    onBack = { viewModel.selectOnlineArtist(null) },
-                    onSongSelected = { isPlayerSheetExpanded = true },
-                    onMoreClick = onMoreClickAction
-                )
+                // User Profile Sheet Overlay
+                if (showProfileSheet && currentUser != null) {
+                    UserProfileSheet(
+                        user = currentUser!!,
+                        viewModel = viewModel,
+                        onDismiss = { showProfileSheet = false }
+                    )
+                }
             }
         }
     }
@@ -1317,10 +1618,10 @@ fun HeaderArea(
     viewModel: MusicViewModel,
     onProfileClick: () -> Unit = {}
 ) {
-    val currentScreen by viewModel.currentScreen.collectAsState()
-    var searchActive by remember { mutableStateOf(false) }
-    val query by viewModel.searchQuery.collectAsState()
-    val currentUser by viewModel.currentUser.collectAsState()
+    val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
+    val searchActive by viewModel.isSearchActive.collectAsStateWithLifecycle()
+    val query by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
 
     // Dynamic greeting based on current local hour
     val greeting = remember {
@@ -1428,7 +1729,9 @@ fun HeaderArea(
 
                 AnimatedSearchToggleButton(
                     active = searchActive,
-                    onToggle = { searchActive = !searchActive }
+                    onToggle = {
+                        if (searchActive) viewModel.closeSearch() else viewModel.openSearch()
+                    }
                 )
             }
         }
@@ -1489,8 +1792,11 @@ fun HeaderArea(
 
 // --- Floating Glass Navigation Bar (Apple Music-Inspired Fluid Liquid Glass Dock) ---
 @Composable
-fun FloatingNavigationBar(viewModel: MusicViewModel) {
-    val currentScreen by viewModel.currentScreen.collectAsState()
+fun FloatingNavigationBar(
+    viewModel: MusicViewModel,
+    pagerProgressProvider: (() -> Float)? = null
+) {
+    val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
     val view = androidx.compose.ui.platform.LocalView.current
     val items = remember {
         listOf(
@@ -1506,8 +1812,55 @@ fun FloatingNavigationBar(viewModel: MusicViewModel) {
         val idx = items.indexOfFirst { it.route == currentScreen }
         if (idx >= 0) idx else 0
     }
+    val isOnPrimaryTab = remember(currentScreen) {
+        items.any { it.route == currentScreen }
+    }
 
-    // Outer Floating Glass Dock Container (Spacious, prominent rounded pill matching reference design)
+    // Fallback spring progress when rendered standalone or on secondary screens
+    val fallbackPillState = animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = spring(dampingRatio = 0.88f, stiffness = 460f),
+        label = "nav_pill_fallback_slide"
+    )
+    val latestOnPrimaryTab by rememberUpdatedState(isOnPrimaryTab)
+    val latestPagerProvider by rememberUpdatedState(pagerProgressProvider)
+
+    // Read strictly inside graphicsLayer{} so drag & settle frames skip composition/layout completely
+    val currentPillPosition = remember {
+        {
+            val provider = latestPagerProvider
+            if (provider != null && latestOnPrimaryTab) {
+                provider().coerceIn(0f, (items.size - 1).toFloat())
+            } else {
+                fallbackPillState.value.coerceIn(0f, (items.size - 1).toFloat())
+            }
+        }
+    }
+
+    // Cached brushes and shapes (allocated once instead of every recomposition)
+    val haloShape = remember { RoundedCornerShape(30.dp) }
+    val capsuleShape = remember { RoundedCornerShape(28.dp) }
+
+    val haloBrush = remember {
+        Brush.radialGradient(
+            colors = listOf(
+                Color(0xFFA855F7).copy(alpha = 0.22f),
+                Color(0xFF7C3AED).copy(alpha = 0.10f),
+                Color.Transparent
+            )
+        )
+    }
+    val capsuleBorderBrush = remember {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color(0xFFF5EEFF).copy(alpha = 0.30f),
+                Color(0xFFC084FC).copy(alpha = 0.16f),
+                Color(0xFF7E22CE).copy(alpha = 0.06f)
+            )
+        )
+    }
+
+    // Outer Floating Glass Dock Container (Real Optical Liquid Glass Dock)
     Box(
         modifier = Modifier
             .testTag("bottom-navigation-bar")
@@ -1515,70 +1868,14 @@ fun FloatingNavigationBar(viewModel: MusicViewModel) {
             .widthIn(max = 480.dp)
             .fillMaxWidth()
             .height(76.dp)
-            .shadow(
-                elevation = 16.dp,
-                shape = RoundedCornerShape(38.dp),
-                ambientColor = Color.Black.copy(alpha = 0.35f),
-                spotColor = Color.Black.copy(alpha = 0.50f)
-            )
-            .background(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFF140A1E),
-                        Color(0xFF090B16)
-                    )
-                ),
-                shape = RoundedCornerShape(38.dp)
-            )
-            .border(
-                width = 0.75.dp,
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.22f),
-                        Color(0xFFC084FC).copy(alpha = 0.14f),
-                        Color.White.copy(alpha = 0.04f)
-                    )
-                ),
-                shape = RoundedCornerShape(38.dp)
+            .liquidGlass(
+                cornerRadius = 38.dp,
+                borderWidth = 0.75.dp,
+                alpha = 0.16f,
+                level = GlassLevel.FLOATING,
+                tintColor = Color(0xFF110A1C)
             )
     ) {
-        // Inner Specular Light Ridge along the upper curvature for physical glass refraction
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .padding(1.dp)
-                .border(
-                    width = 0.5.dp,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.14f),
-                            Color.Transparent,
-                            Color(0xFF8B5CF6).copy(alpha = 0.06f)
-                        )
-                    ),
-                    shape = RoundedCornerShape(37.dp)
-                )
-        )
-
-        // Top Subtle Ambient Purple Glow across the dock's upper edge
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.5.dp)
-                .padding(horizontal = 38.dp)
-                .align(Alignment.TopCenter)
-                .background(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            Color(0xFFC084FC).copy(alpha = 0.30f),
-                            Color(0xFFE9D5FF).copy(alpha = 0.45f),
-                            Color(0xFFC084FC).copy(alpha = 0.30f),
-                            Color.Transparent
-                        )
-                    )
-                )
-        )
 
         // Interactive Content Area with 5 Evenly Distributed Items
         Box(
@@ -1587,63 +1884,33 @@ fun FloatingNavigationBar(viewModel: MusicViewModel) {
                 .padding(horizontal = 6.dp, vertical = 5.dp)
         ) {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val totalWidth = maxWidth
-                val itemWidth = totalWidth / items.size
+                val density = LocalDensity.current
+                val itemWidth = maxWidth / items.size
+                val itemWidthPx = with(density) { itemWidth.toPx() }
 
-                // 240ms Smooth Fluid Transition for Selected Capsule Glide
-                val animatedPillOffset by animateDpAsState(
-                    targetValue = itemWidth * selectedIndex,
-                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                    label = "nav_pill_slide"
-                )
-
-                // Soft Radial Ambient Purple Glow Halo trailing behind the Active Capsule
+                // Soft Radial Ambient Purple Glow Halo trailing behind the Active Capsule (GPU-translated)
                 Box(
                     modifier = Modifier
-                        .offset(x = animatedPillOffset)
+                        .graphicsLayer {
+                            translationX = currentPillPosition() * itemWidthPx
+                        }
                         .width(itemWidth)
                         .fillMaxHeight()
                         .padding(horizontal = 2.dp, vertical = 2.dp)
-                        .background(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    Color(0xFFA855F7).copy(alpha = 0.22f),
-                                    Color(0xFF7C3AED).copy(alpha = 0.10f),
-                                    Color.Transparent
-                                )
-                            ),
-                            shape = RoundedCornerShape(30.dp)
-                        )
+                        .background(brush = haloBrush, shape = haloShape)
                 )
 
-                // Large Prominent Rounded Purple Glass Active Capsule (Reference Design)
+                // Large Prominent Rounded Purple Liquid Lens Active Capsule (GPU-translated 1:1 with pager swipe)
                 Box(
                     modifier = Modifier
-                        .offset(x = animatedPillOffset)
+                        .graphicsLayer {
+                            translationX = currentPillPosition() * itemWidthPx
+                        }
                         .width(itemWidth)
                         .fillMaxHeight()
                         .padding(horizontal = 3.dp, vertical = 2.dp)
-                        .background(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    Color(0xFF9333EA).copy(alpha = 0.40f),
-                                    Color(0xFF6B21A8).copy(alpha = 0.46f),
-                                    Color(0xFF4C1D95).copy(alpha = 0.50f)
-                                )
-                            ),
-                            shape = RoundedCornerShape(28.dp)
-                        )
-                        .border(
-                            width = 0.75.dp,
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    Color(0xFFF5EEFF).copy(alpha = 0.45f),
-                                    Color(0xFFC084FC).copy(alpha = 0.25f),
-                                    Color(0xFF7E22CE).copy(alpha = 0.10f)
-                                )
-                            ),
-                            shape = RoundedCornerShape(28.dp)
-                        )
+                        .liquidGlassCapsuleLens(cornerRadius = 28.dp)
+                        .border(width = 0.75.dp, brush = capsuleBorderBrush, shape = capsuleShape)
                 )
 
                 // Navigation Items Row
@@ -1657,8 +1924,8 @@ fun FloatingNavigationBar(viewModel: MusicViewModel) {
                         val interactionSource = remember { MutableInteractionSource() }
                         val isPressed by interactionSource.collectIsPressedAsState()
 
-                        // Snappy Tactile Press Micro-Compression (0.985f scale)
-                        val pressScale by animateFloatAsState(
+                        // Snappy Tactile Press Micro-Compression (0.985f scale) read inside graphicsLayer{}
+                        val pressScaleState = animateFloatAsState(
                             targetValue = if (isPressed) 0.985f else 1f,
                             animationSpec = tween(
                                 durationMillis = if (isPressed) 80 else 140,
@@ -1666,7 +1933,7 @@ fun FloatingNavigationBar(viewModel: MusicViewModel) {
                             ),
                             label = "nav_item_press_scale_$index"
                         )
-                        val pressAlpha by animateFloatAsState(
+                        val pressAlphaState = animateFloatAsState(
                             targetValue = if (isPressed) 0.94f else 1f,
                             animationSpec = tween(
                                 durationMillis = if (isPressed) 80 else 140,
@@ -1675,28 +1942,11 @@ fun FloatingNavigationBar(viewModel: MusicViewModel) {
                             label = "nav_item_press_alpha_$index"
                         )
 
-                        // Fluid Active State Progress (240ms Ease-Out)
-                        val activeProgress by animateFloatAsState(
-                            targetValue = if (isSelected) 1f else 0f,
-                            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                            label = "nav_active_progress_$index"
-                        )
-
-                        // Subtle Micro-Scale Animation for Active State Transition
-                        val activeScaleProgress by animateFloatAsState(
-                            targetValue = if (isSelected) 1f else 0f,
-                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                            label = "nav_active_scale_$index"
-                        )
-                        val activeScale = 0.985f + (0.015f * activeScaleProgress)
-                        val iconLift = -0.75.dp * activeProgress
-                        val itemColor = Color.White.copy(alpha = 0.55f + (0.45f * activeProgress))
-
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(30.dp))
+                                .clip(haloShape)
                                 .clickable(
                                     interactionSource = interactionSource,
                                     indication = null
@@ -1712,62 +1962,66 @@ fun FloatingNavigationBar(viewModel: MusicViewModel) {
                                 verticalArrangement = Arrangement.Center,
                                 modifier = Modifier.fillMaxHeight()
                             ) {
-                                // Centered Icon Container with Lift, 0.95x->1.05x Scale & Tactile Compression
+                                // Centered Icon Container driven 100% in GPU draw/layer phase (0 recompositions)
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(28.dp)
                                         .graphicsLayer {
-                                            scaleX = activeScale * pressScale
-                                            scaleY = activeScale * pressScale
-                                            alpha = pressAlpha
-                                            translationY = iconLift.toPx()
+                                            val focus = (1f - abs(currentPillPosition() - index.toFloat())).coerceIn(0f, 1f)
+                                            val activeScale = 0.985f + (0.015f * focus)
+                                            val combinedScale = activeScale * pressScaleState.value
+                                            scaleX = combinedScale
+                                            scaleY = combinedScale
+                                            alpha = pressAlphaState.value
+                                            translationY = (-0.75.dp.toPx()) * focus
                                         }
                                 ) {
                                     // Inactive Icon Layer (soft/dimmer white)
-                                    if (activeProgress < 0.99f) {
-                                        Icon(
-                                            imageVector = item.icon,
-                                            contentDescription = null,
-                                            tint = Color.White.copy(alpha = 0.55f),
-                                            modifier = Modifier
-                                                .size(26.dp)
-                                                .graphicsLayer {
-                                                    alpha = 1f - activeProgress
-                                                }
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = item.icon,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = 0.55f),
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .graphicsLayer {
+                                                val focus = (1f - abs(currentPillPosition() - index.toFloat())).coerceIn(0f, 1f)
+                                                alpha = 1f - focus
+                                            }
+                                    )
                                     // Active Icon Layer (crisp solid white)
-                                    if (activeProgress > 0.01f) {
-                                        Icon(
-                                            imageVector = item.icon,
-                                            contentDescription = item.label,
-                                            tint = Color.White,
-                                            modifier = Modifier
-                                                .size(26.dp)
-                                                .graphicsLayer {
-                                                    alpha = activeProgress
-                                                }
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = item.icon,
+                                        contentDescription = item.label,
+                                        tint = Color.White,
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .graphicsLayer {
+                                                val focus = (1f - abs(currentPillPosition() - index.toFloat())).coerceIn(0f, 1f)
+                                                alpha = focus
+                                            }
+                                    )
                                 }
 
                                 Spacer(modifier = Modifier.height(4.dp))
 
-                                // Text Label directly below the icon (0.95x->1.05x Scale synchronized with sliding capsule)
+                                // Text Label synchronized on GPU thread with pill glide (0 per-frame recompositions)
                                 Text(
                                     text = item.label,
                                     fontSize = 12.sp,
-                                    color = itemColor,
-                                    fontWeight = if (activeProgress > 0.5f) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = Color.White,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                     letterSpacing = 0.1.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.graphicsLayer {
-                                        scaleX = activeScale * pressScale
-                                        scaleY = activeScale * pressScale
-                                        alpha = pressAlpha
-                                        translationY = (iconLift * 0.35f).toPx()
+                                        val focus = (1f - abs(currentPillPosition() - index.toFloat())).coerceIn(0f, 1f)
+                                        val activeScale = 0.985f + (0.015f * focus)
+                                        val combinedScale = activeScale * pressScaleState.value
+                                        scaleX = combinedScale
+                                        scaleY = combinedScale
+                                        alpha = (0.55f + (0.45f * focus)) * pressAlphaState.value
+                                        translationY = ((-0.75.dp.toPx()) * 0.35f) * focus
                                     }
                                 )
                             }
@@ -1787,22 +2041,27 @@ fun HomeScreen(
     viewModel: MusicViewModel,
     onSongSelected: () -> Unit,
     onMoreClick: (Song) -> Unit,
-    bottomPadding: Dp = 110.dp
+    bottomPadding: Dp = 110.dp,
+    onOpenAuth: () -> Unit = {}
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val songs by viewModel.allSongs.collectAsState()
-    val favorites by viewModel.favorites.collectAsState()
-    val recentlyPlayed by viewModel.recentlyPlayed.collectAsState()
-    val query by viewModel.searchQuery.collectAsState()
-    val onlineResults by viewModel.onlineSearchResults.collectAsState()
-    val currentUser by viewModel.currentUser.collectAsState()
+    val songs by viewModel.allSongs.collectAsStateWithLifecycle()
+    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+    val favoritePaths by viewModel.favoritePaths.collectAsStateWithLifecycle()
+    val recentlyPlayed by viewModel.recentlyPlayed.collectAsStateWithLifecycle()
+    val query by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val onlineResults by viewModel.onlineSearchResults.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isAdmin = currentUser?.isAdmin == true && currentUser?.email?.equals(com.example.firebase.FirebaseManager.ADMIN_EMAIL, ignoreCase = true) == true
+    val homeWrappedStatus by viewModel.wrappedCoordinator.publicationStatus.collectAsStateWithLifecycle()
 
     LaunchedEffect(query) {
         if (query.isNotBlank()) {
             viewModel.searchOnline(query)
         }
     }
+
+    val songsByPath = remember(songs) { songs.associateBy { it.path } }
 
     val filteredSongs = remember(songs, query) {
         if (query.isBlank()) songs else songs.filter {
@@ -1852,12 +2111,14 @@ fun HomeScreen(
 
             itemsIndexed(
                 items = onlineResults,
-                key = { _, s -> if (s.id.isNotBlank()) s.id else s.path }
+                key = { _, s -> if (s.id.isNotBlank()) s.id else s.path },
+                contentType = { _, _ -> "song_item" }
             ) { index, song ->
                 SongListItem(
                     song = song,
                     index = index,
                     viewModel = viewModel,
+                    isFavorite = song.path in favoritePaths,
                     modifier = Modifier,
                     onClick = {
                         viewModel.playOnlineSong(song, onlineResults)
@@ -1876,7 +2137,7 @@ fun HomeScreen(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(recentlyPlayed.take(10), key = { it.songPath }) { history ->
                         val reconstructed = history.toSong()
-                        val matchingLocal = songs.find { it.path == history.songPath }
+                        val matchingLocal = songsByPath[history.songPath]
                         val targetSong = matchingLocal ?: reconstructed
 
                         SongGlassCard(
@@ -1884,6 +2145,7 @@ fun HomeScreen(
                             artist = history.artist,
                             song = targetSong,
                             viewModel = viewModel,
+                            isFavorite = targetSong.path in favoritePaths,
                             onClick = {
                                 if (targetSong.isOnline) {
                                     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
@@ -1892,6 +2154,7 @@ fun HomeScreen(
                                     val isConnected = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
 
                                     if (isConnected) {
+                                        viewModel.playbackManager.setPlaybackOriginContext("library")
                                         viewModel.playbackManager.setQueue(listOf(targetSong), 0)
                                         onSongSelected()
                                     } else {
@@ -1901,6 +2164,7 @@ fun HomeScreen(
                                     val file = File(targetSong.path)
                                     val exists = file.exists() || targetSong.path.startsWith("content://")
                                     if (exists) {
+                                        viewModel.playbackManager.setPlaybackOriginContext("library")
                                         viewModel.playbackManager.setQueue(listOf(targetSong), 0)
                                         onSongSelected()
                                     } else {
@@ -1911,6 +2175,17 @@ fun HomeScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // Glass Music Wrapped Horizontal Story Carousel Section (only visible inside active availability windows)
+        if (query.isBlank() && homeWrappedStatus.isAnyWrappedAvailable) {
+            item {
+                com.example.wrapped.ui.WrappedHorizontalCarouselSection(
+                    viewModel = viewModel,
+                    onOpenHistory = { viewModel.setScreen("wrapped_history") },
+                    onOpenAuth = onOpenAuth
+                )
             }
         }
 
@@ -1933,7 +2208,7 @@ fun HomeScreen(
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
-                                .liquidGlass(cornerRadius = 20.dp, alpha = 0.12f, level = GlassLevel.SECONDARY),
+                                .liquidGlass(cornerRadius = 20.dp, alpha = 0.12f, level = GlassLevel.SECONDARY, isNestedGlass = true),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -1959,14 +2234,16 @@ fun HomeScreen(
             } else {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(favorites, key = { it.songPath }) { fav ->
-                        val matchingSong = songs.find { it.path == fav.songPath }
+                        val matchingSong = songsByPath[fav.songPath]
                         SongGlassCard(
                             title = fav.title,
                             artist = fav.artist,
                             song = matchingSong,
                             viewModel = viewModel,
+                            isFavorite = true,
                             onClick = {
                                 matchingSong?.let {
+                                    viewModel.playbackManager.setPlaybackOriginContext("library")
                                     viewModel.playbackManager.setQueue(listOf(it), 0)
                                     onSongSelected()
                                 }
@@ -1984,14 +2261,17 @@ fun HomeScreen(
 
         itemsIndexed(
             items = filteredSongs,
-            key = { _, song -> if (song.id.isNotBlank()) song.id else song.path }
+            key = { _, song -> if (song.id.isNotBlank()) song.id else song.path },
+            contentType = { _, _ -> "song_item" }
         ) { index, song ->
             SongListItem(
                 song = song,
                 index = index,
                 viewModel = viewModel,
+                isFavorite = song.path in favoritePaths,
                 modifier = Modifier,
                 onClick = {
+                    viewModel.playbackManager.setPlaybackOriginContext("library")
                     viewModel.playbackManager.setQueue(filteredSongs, index)
                     onSongSelected()
                 },
@@ -2008,13 +2288,14 @@ fun OnlineStreamSpotlight(
     viewModel: MusicViewModel,
     onSongSelected: () -> Unit
 ) {
-    val featuredSongs by viewModel.onlineFeaturedSongs.collectAsState()
-    val trendingSongs by viewModel.onlineTrendingSongs.collectAsState()
-    val onlineArtists by viewModel.onlineArtists.collectAsState()
-    val selectedGenre by viewModel.onlineGenreFilter.collectAsState()
-    val allPublished by viewModel.allOnlinePublishedSongs.collectAsState()
-    val isLoading by viewModel.isOnlineLoading.collectAsState()
-    val currentUser by viewModel.currentUser.collectAsState()
+    val featuredSongs by viewModel.onlineFeaturedSongs.collectAsStateWithLifecycle()
+    val trendingSongs by viewModel.onlineTrendingSongs.collectAsStateWithLifecycle()
+    val onlineArtists by viewModel.onlineArtists.collectAsStateWithLifecycle()
+    val selectedGenre by viewModel.onlineGenreFilter.collectAsStateWithLifecycle()
+    val allPublished by viewModel.allOnlinePublishedSongs.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isOnlineLoading.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val favoritePaths by viewModel.favoritePaths.collectAsStateWithLifecycle()
     val isAdmin = currentUser?.isAdmin == true && currentUser?.email?.equals(com.example.firebase.FirebaseManager.ADMIN_EMAIL, ignoreCase = true) == true
     val genres = remember { listOf("All", "Ambient", "Lo-Fi", "Synthwave", "Chill") }
 
@@ -2121,6 +2402,7 @@ fun OnlineStreamSpotlight(
                         artist = song.artist,
                         song = song,
                         viewModel = viewModel,
+                        isFavorite = song.path in favoritePaths,
                         onClick = {
                             viewModel.playOnlineSong(song, displaySongs)
                             onSongSelected()
@@ -2344,7 +2626,8 @@ fun QuickGridItem(icon: ImageVector, label: String, onClick: () -> Unit) {
                     borderWidth = 1.dp,
                     alpha = 0.14f,
                     level = GlassLevel.SECONDARY,
-                    tintColor = Color(0xFFC084FC)
+                    tintColor = Color(0xFFC084FC),
+                    isNestedGlass = true
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -2437,9 +2720,11 @@ fun SongGlassCard(
     artist: String,
     song: Song?,
     viewModel: MusicViewModel,
+    isFavorite: Boolean? = null,
     onClick: () -> Unit
 ) {
     val view = androidx.compose.ui.platform.LocalView.current
+    val cardShape = remember { RoundedCornerShape(22.dp) }
     Column(
         modifier = Modifier
             .width(138.dp)
@@ -2454,11 +2739,11 @@ fun SongGlassCard(
                 .size(138.dp)
                 .shadow(
                     elevation = 8.dp,
-                    shape = RoundedCornerShape(22.dp),
+                    shape = cardShape,
                     ambientColor = Color.Black.copy(alpha = 0.30f),
                     spotColor = Color.Black.copy(alpha = 0.45f)
                 )
-                .clip(RoundedCornerShape(22.dp))
+                .clip(cardShape)
                 .background(Color(0xFF121526).copy(alpha = 0.45f))
                 .border(
                     width = 0.75.dp,
@@ -2468,7 +2753,7 @@ fun SongGlassCard(
                             Color.White.copy(alpha = 0.04f)
                         )
                     ),
-                    shape = RoundedCornerShape(22.dp)
+                    shape = cardShape
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -2479,9 +2764,11 @@ fun SongGlassCard(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                val favorites by viewModel.favorites.collectAsState()
-                val isFav = remember(favorites, song.path) {
-                    favorites.any { it.songPath == song.path }
+                val isFav = if (isFavorite != null) {
+                    isFavorite
+                } else {
+                    val favoritePaths by viewModel.favoritePaths.collectAsStateWithLifecycle()
+                    song.path in favoritePaths
                 }
 
                 Box(
@@ -2578,100 +2865,20 @@ fun SongListItem(
     index: Int = 0,
     viewModel: MusicViewModel,
     modifier: Modifier = Modifier,
+    isFavorite: Boolean? = null,
     onClick: () -> Unit,
     onMoreClick: () -> Unit
 ) {
     val songId = if (song.id.isNotBlank()) song.id else song.path
-    val coroutineScope = rememberCoroutineScope()
-
-    val animAlpha = remember(songId) { Animatable(0f) }
-    val animTranslationY = remember(songId) { Animatable(14f) }
-    val animScale = remember(songId) { Animatable(0.985f) }
-
-    var isVisibleInViewport by remember(songId) { mutableStateOf(false) }
-    var animationJob by remember(songId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-
-    DisposableEffect(songId) {
-        onDispose {
-            animationJob?.cancel()
-            isVisibleInViewport = false
-        }
-    }
-
     val view = androidx.compose.ui.platform.LocalView.current
+    val rowShape = remember { RoundedCornerShape(18.dp) }
+    val artworkShape = remember { RoundedCornerShape(14.dp) }
 
     Row(
         modifier = modifier
-            .onGloballyPositioned { coordinates ->
-                if (!coordinates.isAttached) return@onGloballyPositioned
-
-                val parentCoords = coordinates.parentLayoutCoordinates
-                val parentHeight = if (parentCoords != null && parentCoords.isAttached) {
-                    parentCoords.size.height.toFloat()
-                } else 0f
-
-                val boundsInParent = if (parentCoords != null && parentCoords.isAttached) {
-                    coordinates.boundsInParent()
-                } else null
-
-                val boundsInWindow = coordinates.boundsInWindow()
-                val windowHeight = view.height.toFloat()
-
-                val isVisibleInParent = if (boundsInParent != null && parentHeight > 0f) {
-                    boundsInParent.bottom > 0f && boundsInParent.top < parentHeight
-                } else true
-
-                val isVisibleInWindow = if (windowHeight > 0f) {
-                    boundsInWindow.bottom > 0f && boundsInWindow.top < windowHeight
-                } else true
-
-                val isCurrentlyVisible = isVisibleInParent && isVisibleInWindow
-
-                if (isCurrentlyVisible && !isVisibleInViewport) {
-                    isVisibleInViewport = true
-                    animationJob?.cancel()
-                    animationJob = coroutineScope.launch {
-                        animAlpha.snapTo(0f)
-                        animTranslationY.snapTo(14f)
-                        animScale.snapTo(0.985f)
-
-                        launch {
-                            animAlpha.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
-                            )
-                        }
-                        launch {
-                            animTranslationY.animateTo(
-                                targetValue = 0f,
-                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                            )
-                        }
-                        launch {
-                            animScale.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                            )
-                        }
-                    }
-                } else if (!isCurrentlyVisible && isVisibleInViewport) {
-                    isVisibleInViewport = false
-                    animationJob?.cancel()
-                    animationJob = coroutineScope.launch {
-                        animAlpha.snapTo(0f)
-                        animTranslationY.snapTo(14f)
-                        animScale.snapTo(0.985f)
-                    }
-                }
-            }
-            .graphicsLayer {
-                alpha = animAlpha.value
-                translationY = animTranslationY.value
-                scaleX = animScale.value
-                scaleY = animScale.value
-            }
+            .staggeredEntranceEffect(index = index, offsetY = 10.dp, key = "song:$songId")
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(rowShape)
             .pressScaleEffect(0.98f)
             .liquidGlass(cornerRadius = 18.dp, borderWidth = 0.75.dp, alpha = 0.04f, level = GlassLevel.SECONDARY)
             .clickable {
@@ -2686,12 +2893,12 @@ fun SongListItem(
                 .size(48.dp)
                 .shadow(
                     elevation = 4.dp,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = artworkShape,
                     ambientColor = Color.Black.copy(alpha = 0.25f),
                     spotColor = Color.Black.copy(alpha = 0.35f)
                 )
-                .clip(RoundedCornerShape(14.dp))
-                .border(0.75.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(14.dp)),
+                .clip(artworkShape)
+                .border(0.75.dp, Color.White.copy(alpha = 0.2f), artworkShape),
             contentAlignment = Alignment.Center
         ) {
             SongArtwork(
@@ -2746,18 +2953,18 @@ fun SongListItem(
             modifier = Modifier.padding(end = 4.dp)
         )
 
-        val favorites by viewModel.favorites.collectAsState()
-        val isFav = remember(favorites, song.path) {
-            favorites.any { it.songPath == song.path }
+        val isFav = if (isFavorite != null) {
+            isFavorite
+        } else {
+            val favoritePaths by viewModel.favoritePaths.collectAsStateWithLifecycle()
+            song.path in favoritePaths
         }
 
         IconButton(
             onClick = {
                 viewModel.toggleFavorite(song, !isFav)
             },
-            modifier = Modifier
-                .size(36.dp)
-                .pressScaleEffect()
+            modifier = Modifier.size(36.dp)
         ) {
             Icon(
                 imageVector = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
@@ -2769,9 +2976,7 @@ fun SongListItem(
 
         IconButton(
             onClick = onMoreClick,
-            modifier = Modifier
-                .size(36.dp)
-                .pressScaleEffect()
+            modifier = Modifier.size(36.dp)
         ) {
             Icon(
                 imageVector = Icons.Default.MoreVert,
@@ -2851,19 +3056,10 @@ fun LiquidGlassPullToRefresh(
         }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "refresh_spin")
-    val spinningAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "spin_angle"
-    )
-
     val pullProgress = (animatedOffset / triggerPx).coerceIn(0f, 1f)
     val indicatorVisible = animatedOffset > 6.dp.value || isRefreshing
+
+    val pullBackdropState = rememberLiquidGlassBackdropState()
 
     Box(
         modifier = modifier
@@ -2873,6 +3069,7 @@ fun LiquidGlassPullToRefresh(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .liquidGlassBackdropSource(pullBackdropState)
                 .graphicsLayer {
                     translationY = animatedOffset * 0.42f
                 }
@@ -2884,37 +3081,41 @@ fun LiquidGlassPullToRefresh(
             val scale = (0.75f + 0.25f * pullProgress).coerceIn(0.75f, 1f)
             val alpha = (pullProgress * 1.3f).coerceIn(0f, 1f)
 
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .offset { IntOffset(0, (animatedOffset * 0.7f - 6.dp.toPx()).toInt()) }
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        this.alpha = alpha
-                    }
-                    .clip(RoundedCornerShape(22.dp))
-                    .liquidGlass(
-                        cornerRadius = 22.dp,
-                        borderWidth = 1.dp,
-                        alpha = 0.16f,
-                        level = GlassLevel.PRIMARY
-                    )
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-            ) {
+            CompositionLocalProvider(LocalContentGlassBackdrop provides pullBackdropState) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .offset { IntOffset(0, (animatedOffset * 0.7f - 6.dp.toPx()).toInt()) }
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            this.alpha = alpha
+                        }
+                        .clip(RoundedCornerShape(22.dp))
+                        .liquidGlass(
+                            cornerRadius = 22.dp,
+                            borderWidth = 1.dp,
+                            alpha = 0.34f,
+                            level = GlassLevel.FLOATING
+                        )
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
-                    val rotation = if (isRefreshing) spinningAngle else pullProgress * 280f
-                    Icon(
-                        imageVector = Icons.Default.Sync,
-                        contentDescription = "Sync Library",
-                        tint = Color(0xFFC084FC),
-                        modifier = Modifier
-                            .size(16.dp)
-                            .graphicsLayer { rotationZ = rotation }
-                    )
+                    if (isRefreshing) {
+                        RefreshSyncSpinIcon()
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = "Sync Library",
+                            tint = Color(0xFFC084FC),
+                            modifier = Modifier
+                                .size(16.dp)
+                                .graphicsLayer { rotationZ = pullProgress * 280f }
+                        )
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = when {
@@ -2929,8 +3130,31 @@ fun LiquidGlassPullToRefresh(
                     )
                 }
             }
+            }
         }
     }
+}
+
+@Composable
+private fun RefreshSyncSpinIcon() {
+    val infiniteTransition = rememberInfiniteTransition(label = "refresh_spin")
+    val spinningAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "spin_angle"
+    )
+    Icon(
+        imageVector = Icons.Default.Sync,
+        contentDescription = "Sync Library",
+        tint = Color(0xFFC084FC),
+        modifier = Modifier
+            .size(16.dp)
+            .graphicsLayer { rotationZ = spinningAngle }
+    )
 }
 
 // --- Songs Screen is implemented in SongsView.kt ---
@@ -2938,12 +3162,13 @@ fun LiquidGlassPullToRefresh(
 // --- Albums Screen ---
 @Composable
 fun AlbumsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomPadding: Dp = 110.dp) {
-    val songs by viewModel.allSongs.collectAsState()
-    val isRefreshing by viewModel.isRefreshing.collectAsState()
+    val songs by viewModel.allSongs.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val albums = remember(songs) {
         songs.groupBy { it.album }
     }
     val gridState = rememberLazyGridState()
+    val albumNames = remember(albums) { albums.keys.toList() }
 
     LiquidGlassPullToRefresh(
         isRefreshing = isRefreshing,
@@ -2959,7 +3184,7 @@ fun AlbumsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomPa
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            itemsIndexed(albums.keys.toList(), key = { _, albumName -> albumName }) { index, albumName ->
+            itemsIndexed(albumNames, key = { _, albumName -> albumName }) { index, albumName ->
                 val albumSongs = albums[albumName] ?: emptyList()
                 Column(
                     modifier = Modifier
@@ -2968,6 +3193,7 @@ fun AlbumsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomPa
                         .clip(RoundedCornerShape(24.dp))
                         .pressScaleEffect(pressedScale = 0.985f)
                         .clickable {
+                            viewModel.playbackManager.setPlaybackOriginContext("album")
                             viewModel.playbackManager.setQueue(albumSongs, 0)
                             onSongSelected()
                         }
@@ -3038,12 +3264,13 @@ fun ArtistProfileScreen(
     viewModel: MusicViewModel,
     onBack: () -> Unit,
     onSongSelected: () -> Unit,
-    onMoreClick: (Song) -> Unit
+    onMoreClick: (Song) -> Unit,
+    isBackEnabled: Boolean = true
 ) {
-    val selectedArtistSongs by viewModel.selectedArtistSongs.collectAsState()
-    val isSongsLoading by viewModel.isSelectedArtistSongsLoading.collectAsState()
-    val allOnlinePublishedSongs by viewModel.allOnlinePublishedSongs.collectAsState()
-    val adminSongs by viewModel.adminSongs.collectAsState()
+    val selectedArtistSongs by viewModel.selectedArtistSongs.collectAsStateWithLifecycle()
+    val isSongsLoading by viewModel.isSelectedArtistSongsLoading.collectAsStateWithLifecycle()
+    val allOnlinePublishedSongs by viewModel.allOnlinePublishedSongs.collectAsStateWithLifecycle()
+    val adminSongs by viewModel.adminSongs.collectAsStateWithLifecycle()
 
     // Requirement 11: Authoritative query SELECT * FROM public.songs WHERE artist_id = '<ARTIST_UUID>'
     LaunchedEffect(artist.id) {
@@ -3061,15 +3288,43 @@ fun ArtistProfileScreen(
     }
 
     var searchQuery by remember { mutableStateOf("") }
-    val filteredSongs = artistSongs.filter {
-        it.title.contains(searchQuery, ignoreCase = true)
+    val filteredSongs = remember(artistSongs, searchQuery) {
+        if (searchQuery.isBlank()) artistSongs
+        else artistSongs.filter { it.title.contains(searchQuery, ignoreCase = true) }
     }
 
-    BackHandler(onBack = onBack)
+    val predictiveProgress = remember { Animatable(0f) }
+    var predictiveEdgeSign by remember { mutableFloatStateOf(1f) }
+    val latestOnBack by rememberUpdatedState(onBack)
+
+    PredictiveBackHandler(enabled = isBackEnabled) { progress ->
+        try {
+            progress.collect { backEvent ->
+                predictiveEdgeSign = if (backEvent.swipeEdge == 1) -1f else 1f
+                predictiveProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
+            }
+            predictiveProgress.snapTo(0f)
+            latestOnBack()
+        } catch (e: CancellationException) {
+            predictiveProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = GestureSprings.PredictiveBackRecover
+            )
+            throw e
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer {
+                val p = predictiveProgress.value
+                val s = 1f - (p * 0.045f)
+                scaleX = s
+                scaleY = s
+                translationX = p * 32.dp.toPx() * predictiveEdgeSign
+                alpha = 1f - (p * 0.14f)
+            }
             .background(Color(0xFF0F172A))
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -3232,6 +3487,7 @@ fun ArtistProfileScreen(
                         .clip(CircleShape)
                         .background(Color(0xFF38BDF8))
                         .clickable(enabled = artistSongs.isNotEmpty()) {
+                            viewModel.playbackManager.setPlaybackOriginContext("artist")
                             viewModel.playbackManager.setQueue(artistSongs, 0, autoPlay = true)
                             onSongSelected()
                         },
@@ -3269,61 +3525,14 @@ fun ArtistProfileScreen(
                 ) {
                     itemsIndexed(filteredSongs, key = { _, s -> if (s.id.isNotBlank()) s.id else s.path }) { index, song ->
                         val itemId = if (song.id.isNotBlank()) song.id else song.path
-                        var hasEnteredViewport by remember(itemId) { mutableStateOf(false) }
-
-                        val animAlpha = remember(itemId) { Animatable(0f) }
-                        val animTranslationY = remember(itemId) { Animatable(14f) }
-                        val animScale = remember(itemId) { Animatable(0.985f) }
-
-                        DisposableEffect(itemId) {
-                            onDispose {
-                                hasEnteredViewport = false
-                            }
-                        }
-
-                        LaunchedEffect(itemId, hasEnteredViewport) {
-                            if (!hasEnteredViewport) return@LaunchedEffect
-
-                            animAlpha.snapTo(0f)
-                            animTranslationY.snapTo(14f)
-                            animScale.snapTo(0.985f)
-
-                            launch {
-                                animAlpha.animateTo(
-                                    targetValue = 1f,
-                                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
-                                )
-                            }
-                            launch {
-                                animTranslationY.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                                )
-                            }
-                            launch {
-                                animScale.animateTo(
-                                    targetValue = 1f,
-                                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                                )
-                            }
-                        }
 
                         Row(
                             modifier = Modifier
-                                .onPlaced {
-                                    if (!hasEnteredViewport) {
-                                        hasEnteredViewport = true
-                                    }
-                                }
                                 .fillMaxWidth()
-                                .graphicsLayer {
-                                    alpha = animAlpha.value
-                                    translationY = animTranslationY.value
-                                    scaleX = animScale.value
-                                    scaleY = animScale.value
-                                }
-                                .liquidGlass(cornerRadius = 16.dp, alpha = 0.06f)
+                                .staggeredEntranceEffect(index = index, offsetY = 14.dp, key = "artist:$itemId")
+                                .liquidGlass(cornerRadius = 16.dp, alpha = 0.06f, refractBackdrop = false)
                                 .clickable {
+                                    viewModel.playbackManager.setPlaybackOriginContext("artist")
                                     viewModel.playbackManager.setQueue(filteredSongs, index, autoPlay = true)
                                     onSongSelected()
                                 }
@@ -3377,18 +3586,24 @@ fun ArtistProfileScreen(
 // --- Artists Screen ---
 @Composable
 fun ArtistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomPadding: Dp = 110.dp) {
-    val artists by viewModel.adminArtists.collectAsState()
-    val songs by viewModel.allSongs.collectAsState()
-    val onlineSongs by viewModel.allOnlinePublishedSongs.collectAsState()
-    val adminSongs by viewModel.adminSongs.collectAsState()
-    val isRefreshing by viewModel.isRefreshing.collectAsState()
-    val isLoading by viewModel.isAdminArtistsLoading.collectAsState()
+    val artists by viewModel.adminArtists.collectAsStateWithLifecycle()
+    val songs by viewModel.allSongs.collectAsStateWithLifecycle()
+    val onlineSongs by viewModel.allOnlinePublishedSongs.collectAsStateWithLifecycle()
+    val adminSongs by viewModel.adminSongs.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isAdminArtistsLoading.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
 
-    LaunchedEffect(Unit) {
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val isAdmin = currentUser?.isAdmin == true &&
+        com.example.firebase.FirebaseManager.isAdminEmail(currentUser?.email)
+
+    LaunchedEffect(isAdmin) {
         viewModel.loadAdminArtists()
         viewModel.loadAllOnlinePublishedSongs(force = false)
-        viewModel.loadAdminSongs()
+        if (isAdmin) {
+            viewModel.loadAdminSongs()
+        }
     }
 
     val allKnownSongs = remember(songs, onlineSongs, adminSongs) {
@@ -3560,6 +3775,7 @@ fun ArtistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomP
                         if (artistSongs.isNotEmpty()) {
                             IconButton(
                                 onClick = {
+                                    viewModel.playbackManager.setPlaybackOriginContext("artist")
                                     viewModel.playbackManager.setQueue(artistSongs, 0)
                                     onSongSelected()
                                 }
@@ -3582,7 +3798,7 @@ fun ArtistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomP
 // --- Folders Screen ---
 @Composable
 fun FoldersScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomPadding: Dp = 110.dp) {
-    val songs by viewModel.allSongs.collectAsState()
+    val songs by viewModel.allSongs.collectAsStateWithLifecycle()
     val folders = remember(songs) {
         songs.groupBy { song ->
             File(song.path).parentFile?.name ?: "Root Storage"
@@ -3605,6 +3821,7 @@ fun FoldersScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomP
                     .pressScaleEffect(0.98f)
                     .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.06f, level = GlassLevel.SECONDARY)
                     .clickable {
+                        viewModel.playbackManager.setPlaybackOriginContext("library")
                         viewModel.playbackManager.setQueue(folderSongs, 0)
                         onSongSelected()
                     }
@@ -3619,7 +3836,8 @@ fun FoldersScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomP
                             borderWidth = 0.75.dp,
                             alpha = 0.12f,
                             level = GlassLevel.SECONDARY,
-                            tintColor = Color(0xFFC084FC)
+                            tintColor = Color(0xFFC084FC),
+                            isNestedGlass = true
                         ),
                     contentAlignment = Alignment.Center
                 ) {
@@ -3699,13 +3917,21 @@ fun com.example.data.PlaybackHistoryEntity.toSong(): Song {
 }
 
 fun com.example.data.PlaylistSongEntity.toSong(): Song {
+    val isCloud = this.isOnline ||
+            this.songPath.startsWith("http://") ||
+            this.songPath.startsWith("https://")
     return Song(
-        path = this.songPath,
+        id = if (this.r2ObjectKey?.isNotBlank() == true) this.r2ObjectKey else this.songPath,
+        path = this.audioUrl ?: this.songPath,
         title = this.title,
         artist = this.artist,
         duration = this.duration,
         album = this.album,
-        genre = "Playlist"
+        genre = "Playlist",
+        artworkUri = this.artworkUri,
+        audioUrl = this.audioUrl ?: if (isCloud) this.songPath else null,
+        r2ObjectKey = this.r2ObjectKey,
+        sourceType = if (isCloud) com.example.data.SongSourceType.ONLINE else com.example.data.SongSourceType.LOCAL
     )
 }
 
@@ -3785,11 +4011,12 @@ fun PlaylistDetailView(
     selected: SelectedPlaylist,
     viewModel: MusicViewModel,
     onBack: () -> Unit,
-    onSongSelected: () -> Unit
+    onSongSelected: () -> Unit,
+    isBackEnabled: Boolean = true
 ) {
     val context = LocalContext.current
     val view = androidx.compose.ui.platform.LocalView.current
-    val allSongs by viewModel.allSongs.collectAsState()
+    val allSongs by viewModel.allSongs.collectAsStateWithLifecycle()
 
     val playlistSongs = remember { mutableStateListOf<Song>() }
     val customPlaylistSongs = remember { mutableStateListOf<com.example.data.PlaylistSongEntity>() }
@@ -3800,7 +4027,7 @@ fun PlaylistDetailView(
 
     when (selected) {
         is SelectedPlaylist.Custom -> {
-            val dbSongs by viewModel.getPlaylistSongs(selected.playlist.id).collectAsState(initial = emptyList())
+            val dbSongs by viewModel.getPlaylistSongs(selected.playlist.id).collectAsStateWithLifecycle(initialValue = emptyList())
             LaunchedEffect(dbSongs) {
                 customPlaylistSongs.clear()
                 customPlaylistSongs.addAll(dbSongs)
@@ -3825,14 +4052,23 @@ fun PlaylistDetailView(
     var showAddSongsSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
 
-    val filteredSongs = playlistSongs.filter {
-        it.title.contains(searchQuery, ignoreCase = true) ||
-        it.artist.contains(searchQuery, ignoreCase = true)
+    BackHandler(enabled = isBackEnabled, onBack = onBack)
+
+    val filteredSongs by remember {
+        derivedStateOf {
+            if (searchQuery.isBlank()) playlistSongs.toList()
+            else playlistSongs.filter {
+                it.title.contains(searchQuery, ignoreCase = true) ||
+                it.artist.contains(searchQuery, ignoreCase = true)
+            }
+        }
     }
 
-    val totalDurationMs = playlistSongs.sumOf { it.duration }
+    val totalDurationMs by remember {
+        derivedStateOf { playlistSongs.sumOf { it.duration } }
+    }
     val formattedTotalDuration = remember(totalDurationMs) {
         val totalSecs = totalDurationMs / 1000
         val hrs = totalSecs / 3600
@@ -3877,7 +4113,7 @@ fun PlaylistDetailView(
                         )
                     )
 
-                    val playlists by viewModel.playlists.collectAsState()
+                    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
                     val nameExists = playlists.any { it.name.equals(newName, ignoreCase = true) && (selected as? SelectedPlaylist.Custom)?.playlist?.id != it.id }
                     if (nameExists) {
                         Text("A playlist with this name already exists", color = Color(0xFFFCA5A5), fontSize = 12.sp)
@@ -3885,7 +4121,7 @@ fun PlaylistDetailView(
                 }
             },
             confirmButton = {
-                val playlists by viewModel.playlists.collectAsState()
+                val playlists by viewModel.playlists.collectAsStateWithLifecycle()
                 val nameExists = playlists.any { it.name.equals(newName, ignoreCase = true) && (selected as? SelectedPlaylist.Custom)?.playlist?.id != it.id }
                 Button(
                     onClick = {
@@ -3920,9 +4156,12 @@ fun PlaylistDetailView(
             title = { Text("Add Songs to Playlist", color = Color.White, fontWeight = FontWeight.Bold) },
             text = {
                 var addSearchQuery by remember { mutableStateOf("") }
-                val filteredLibrary = allSongs.filter {
-                    it.title.contains(addSearchQuery, ignoreCase = true) ||
-                    it.artist.contains(addSearchQuery, ignoreCase = true)
+                val filteredLibrary = remember(allSongs, addSearchQuery) {
+                    if (addSearchQuery.isBlank()) allSongs
+                    else allSongs.filter {
+                        it.title.contains(addSearchQuery, ignoreCase = true) ||
+                        it.artist.contains(addSearchQuery, ignoreCase = true)
+                    }
                 }
                 val selectedSongs = remember { mutableStateListOf<Song>() }
                 var allowDuplicates by remember { mutableStateOf(false) }
@@ -3960,62 +4199,13 @@ fun PlaylistDetailView(
                     ) {
                         items(filteredLibrary, key = { song -> if (song.id.isNotBlank()) song.id else song.path }) { song ->
                             val songId = if (song.id.isNotBlank()) song.id else song.path
-                            var hasEnteredViewport by remember(songId) { mutableStateOf(false) }
-
-                            val animAlpha = remember(songId) { Animatable(0f) }
-                            val animTranslationY = remember(songId) { Animatable(14f) }
-                            val animScale = remember(songId) { Animatable(0.985f) }
-
-                            DisposableEffect(songId) {
-                                onDispose {
-                                    hasEnteredViewport = false
-                                }
-                            }
-
-                            LaunchedEffect(songId, hasEnteredViewport) {
-                                if (!hasEnteredViewport) return@LaunchedEffect
-
-                                animAlpha.snapTo(0f)
-                                animTranslationY.snapTo(14f)
-                                animScale.snapTo(0.985f)
-
-                                launch {
-                                    animAlpha.animateTo(
-                                        targetValue = 1f,
-                                        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
-                                    )
-                                }
-                                launch {
-                                    animTranslationY.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                                    )
-                                }
-                                launch {
-                                    animScale.animateTo(
-                                        targetValue = 1f,
-                                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                                    )
-                                }
-                            }
-
                             val isSelected = selectedSongs.contains(song)
                             val alreadyInPlaylist = playlistSongs.any { it.path == song.path }
 
                             Row(
                                 modifier = Modifier
-                                    .onPlaced {
-                                        if (!hasEnteredViewport) {
-                                            hasEnteredViewport = true
-                                        }
-                                    }
                                     .fillMaxWidth()
-                                    .graphicsLayer {
-                                        alpha = animAlpha.value
-                                        translationY = animTranslationY.value
-                                        scaleX = animScale.value
-                                        scaleY = animScale.value
-                                    }
+                                    .staggeredEntranceEffect(offsetY = 14.dp, key = "add:$songId")
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (isSelected) Color.White.copy(alpha = 0.12f) else Color.Transparent)
                                     .clickable {
@@ -4086,435 +4276,424 @@ fun PlaylistDetailView(
         )
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 20.dp)
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 120.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // Top Action Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            AnimatedTactileIconButton(
-                imageVector = Icons.Default.ArrowBack,
-                contentDescription = "Back",
-                onClick = onBack,
-                iconSize = 24.dp
-            )
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                AnimatedTactileIconButton(
+                    imageVector = Icons.Default.ArrowBack,
+                    contentDescription = "Back",
+                    onClick = onBack,
+                    iconSize = 24.dp
+                )
 
-            Text(
-                text = if (isCustom) "Custom Playlist" else "Smart Playlist",
-                color = Color.White.copy(alpha = 0.7f),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+                Text(
+                    text = if (isCustom) "Custom Playlist" else "Smart Playlist",
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
 
-            Row {
-                if (isCustom) {
-                    AnimatedTactileIconButton(
-                        imageVector = Icons.Default.Edit,
-                        contentDescription = "Rename",
-                        onClick = {
-                            newName = playlistName
-                            showRenameDialog = true
-                        },
-                        iconSize = 22.dp,
-                        rotationDeg = 20f
-                    )
+                Row {
+                    if (isCustom) {
+                        AnimatedTactileIconButton(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Rename",
+                            onClick = {
+                                newName = playlistName
+                                showRenameDialog = true
+                            },
+                            iconSize = 22.dp,
+                            rotationDeg = 20f
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
                 }
-                Spacer(modifier = Modifier.width(4.dp))
             }
         }
 
         // Header Card (Liquid Glass)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(cornerRadius = 24.dp, alpha = 0.08f)
-                .padding(16.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Cover Collage with picker trigger
-                Box(
-                    modifier = Modifier
-                        .size(110.dp)
-                        .clickable(enabled = isCustom) {
-                            coverPickerLauncher.launch("image/*")
-                        }
-                ) {
-                    PlaylistCoverCollage(
-                        songs = playlistSongs,
-                        viewModel = viewModel,
-                        coverPath = playlistCoverPath,
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-                    if (isCustom) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.3f))
-                                .padding(6.dp),
-                            contentAlignment = Alignment.BottomEnd
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PhotoCamera,
-                                contentDescription = "Change Cover",
-                                tint = Color.White.copy(alpha = 0.8f),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.width(16.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = playlistName,
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = "$formattedTotalDuration • ${playlistSongs.size} tracks",
-                        color = Color.White.copy(alpha = 0.6f),
-                        fontSize = 13.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Play Button
-                        IconButton(
-                            onClick = {
-                                view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
-                                if (playlistSongs.isNotEmpty()) {
-                                    viewModel.playbackManager.setQueue(playlistSongs, 0)
-                                    onSongSelected()
-                                } else {
-                                    Toast.makeText(context, "Playlist is empty!", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFC084FC))
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "Play", tint = Color.Black)
-                        }
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        // Shuffle Button
-                        IconButton(
-                            onClick = {
-                                view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
-                                if (playlistSongs.isNotEmpty()) {
-                                    viewModel.playbackManager.setQueue(playlistSongs.shuffled(), 0)
-                                    onSongSelected()
-                                } else {
-                                    Toast.makeText(context, "Playlist is empty!", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.1f))
-                                .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape)
-                        ) {
-                            Icon(Icons.Default.Shuffle, contentDescription = "Shuffle", tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Advanced Queue operations
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = {
-                    view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                    if (playlistSongs.isNotEmpty()) {
-                        playlistSongs.forEach { viewModel.playbackManager.addToQueue(it) }
-                        Toast.makeText(context, "Added ${playlistSongs.size} songs to queue", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Default.Queue, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Add Queue", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            }
-
-            Button(
-                onClick = {
-                    view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                    if (playlistSongs.isNotEmpty()) {
-                        val reversed = playlistSongs.reversed()
-                        reversed.forEach { viewModel.playbackManager.playNext(it) }
-                        Toast.makeText(context, "${playlistSongs.size} songs set to play next", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Play Next", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Actions & Search Row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Search Inside Playlist
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search songs in playlist...", color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.5f), modifier = Modifier.size(16.dp)) },
-                modifier = Modifier
-                    .weight(1f)
-                    .height(50.dp),
-                textStyle = LocalTextStyle.current.copy(fontSize = 13.sp),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Color.White.copy(alpha = 0.05f),
-                    unfocusedContainerColor = Color.White.copy(alpha = 0.05f),
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White
-                ),
-                shape = RoundedCornerShape(12.dp)
-            )
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            if (isCustom) {
-                // Add Songs trigger
-                IconButton(
-                    onClick = { showAddSongsSheet = true },
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFFC084FC).copy(alpha = 0.15f))
-                ) {
-                    Icon(imageVector = Icons.Default.Add, contentDescription = "Add Songs", tint = Color(0xFFC084FC))
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Reorder Mode toggle
-                IconButton(
-                    onClick = { isReorderMode = !isReorderMode },
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (isReorderMode) Color(0xFFC084FC) else Color.White.copy(alpha = 0.08f))
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SwapVert,
-                        contentDescription = "Reorder",
-                        tint = if (isReorderMode) Color.Black else Color.White
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // Playlist Tracks List
-        if (filteredSongs.isEmpty()) {
+        item {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
+                    .liquidGlass(cornerRadius = 24.dp, alpha = 0.08f)
+                    .padding(16.dp)
             ) {
-                Text(
-                    text = if (searchQuery.isNotEmpty()) "No matching tracks found" else "Playlist is empty",
-                    color = Color.White.copy(alpha = 0.4f),
-                    fontSize = 14.sp
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Cover Collage with picker trigger
+                    Box(
+                        modifier = Modifier
+                            .size(110.dp)
+                            .clickable(enabled = isCustom) {
+                                coverPickerLauncher.launch("image/*")
+                            }
+                    ) {
+                        PlaylistCoverCollage(
+                            songs = playlistSongs,
+                            viewModel = viewModel,
+                            coverPath = playlistCoverPath,
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        if (isCustom) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.3f))
+                                    .padding(6.dp),
+                                contentAlignment = Alignment.BottomEnd
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PhotoCamera,
+                                    contentDescription = "Change Cover",
+                                    tint = Color.White.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(16.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = playlistName,
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = "$formattedTotalDuration • ${playlistSongs.size} tracks",
+                            color = Color.White.copy(alpha = 0.6f),
+                            fontSize = 13.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // Play Button
+                            IconButton(
+                                onClick = {
+                                    view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                                    if (playlistSongs.isNotEmpty()) {
+                                        val ctxId = if (selected is SelectedPlaylist.Custom) selected.playlist.id.toString() else (selected as SelectedPlaylist.Smart).id
+                                        viewModel.playbackManager.setPlaybackOriginContext("playlist", ctxId, playlistName)
+                                        viewModel.playbackManager.setQueue(playlistSongs, 0)
+                                        onSongSelected()
+                                    } else {
+                                        Toast.makeText(context, "Playlist is empty!", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFC084FC))
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = "Play", tint = Color.Black)
+                            }
+
+                            Spacer(modifier = Modifier.width(12.dp))
+
+                            // Shuffle Button
+                            IconButton(
+                                onClick = {
+                                    view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                                    if (playlistSongs.isNotEmpty()) {
+                                        val ctxId = if (selected is SelectedPlaylist.Custom) selected.playlist.id.toString() else (selected as SelectedPlaylist.Smart).id
+                                        viewModel.playbackManager.setPlaybackOriginContext("playlist", ctxId, playlistName)
+                                        viewModel.playbackManager.setQueue(playlistSongs.shuffled(), 0)
+                                        onSongSelected()
+                                    } else {
+                                        Toast.makeText(context, "Playlist is empty!", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.1f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape)
+                            ) {
+                                Icon(Icons.Default.Shuffle, contentDescription = "Shuffle", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            LazyColumn(
+        }
+
+        // Advanced Queue operations
+        item {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                itemsIndexed(
-                    items = filteredSongs,
-                    key = { index, song -> "${if (song.id.isNotBlank()) song.id else song.path}_$index" }
-                ) { index, song ->
-                    val itemId = "${if (song.id.isNotBlank()) song.id else song.path}_$index"
-                    var hasEnteredViewport by remember(itemId) { mutableStateOf(false) }
-
-                    val animAlpha = remember(itemId) { Animatable(0f) }
-                    val animTranslationY = remember(itemId) { Animatable(14f) }
-                    val animScale = remember(itemId) { Animatable(0.985f) }
-
-                    DisposableEffect(itemId) {
-                        onDispose {
-                            hasEnteredViewport = false
+                Button(
+                    onClick = {
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        if (playlistSongs.isNotEmpty()) {
+                            playlistSongs.forEach { viewModel.playbackManager.addToQueue(it) }
+                            Toast.makeText(context, "Added ${playlistSongs.size} songs to queue", Toast.LENGTH_SHORT).show()
                         }
-                    }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Queue, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Add Queue", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
 
-                    LaunchedEffect(itemId, hasEnteredViewport) {
-                        if (!hasEnteredViewport) return@LaunchedEffect
-
-                        animAlpha.snapTo(0f)
-                        animTranslationY.snapTo(14f)
-                        animScale.snapTo(0.985f)
-
-                        launch {
-                            animAlpha.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
-                            )
+                Button(
+                    onClick = {
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        if (playlistSongs.isNotEmpty()) {
+                            val reversed = playlistSongs.reversed()
+                            reversed.forEach { viewModel.playbackManager.playNext(it) }
+                            Toast.makeText(context, "${playlistSongs.size} songs set to play next", Toast.LENGTH_SHORT).show()
                         }
-                        launch {
-                            animTranslationY.animateTo(
-                                targetValue = 0f,
-                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                            )
-                        }
-                        launch {
-                            animScale.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                            )
-                        }
-                    }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Play Next", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
 
-                    Row(
+        // Actions & Search Row
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Search Inside Playlist
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search songs in playlist...", color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.5f), modifier = Modifier.size(16.dp)) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp),
+                    textStyle = LocalTextStyle.current.copy(fontSize = 13.sp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.White.copy(alpha = 0.05f),
+                        unfocusedContainerColor = Color.White.copy(alpha = 0.05f),
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                )
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                if (isCustom) {
+                    // Add Songs trigger
+                    IconButton(
+                        onClick = { showAddSongsSheet = true },
                         modifier = Modifier
-                            .onPlaced {
-                                if (!hasEnteredViewport) {
-                                    hasEnteredViewport = true
-                                }
-                            }
-                            .fillMaxWidth()
-                            .graphicsLayer {
-                                alpha = animAlpha.value
-                                translationY = animTranslationY.value
-                                scaleX = animScale.value
-                                scaleY = animScale.value
-                            }
-                            .liquidGlass(cornerRadius = 16.dp, alpha = 0.06f)
-                            .clickable {
-                                view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                                viewModel.playbackManager.setQueue(filteredSongs, index)
-                                onSongSelected()
-                            }
-                            .padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFC084FC).copy(alpha = 0.15f))
                     ) {
+                        Icon(imageVector = Icons.Default.Add, contentDescription = "Add Songs", tint = Color(0xFFC084FC))
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    // Reorder Mode toggle
+                    IconButton(
+                        onClick = { isReorderMode = !isReorderMode },
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isReorderMode) Color(0xFFC084FC) else Color.White.copy(alpha = 0.08f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SwapVert,
+                            contentDescription = "Reorder",
+                            tint = if (isReorderMode) Color.Black else Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        // Playlist Tracks List or Empty State
+        if (filteredSongs.isEmpty()) {
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.05f))
+                                .border(1.dp, Color.White.copy(alpha = 0.1f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.QueueMusic,
+                                contentDescription = null,
+                                tint = Color(0xFFC084FC),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = "${index + 1}",
-                            color = Color.White.copy(alpha = 0.4f),
-                            fontSize = 12.sp,
-                            modifier = Modifier.width(24.dp),
+                            text = if (searchQuery.isNotEmpty()) "No matching tracks found" else "This playlist is empty",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center
                         )
-
-                        SongArtwork(
-                            song = song,
-                            viewModel = viewModel,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = if (searchQuery.isNotEmpty()) "Try searching with a different keyword." else "Add songs from your library to fill this custom playlist.",
+                            color = Color.White.copy(alpha = 0.5f),
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
                         )
+                    }
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = filteredSongs,
+                key = { index, song -> "${if (song.id.isNotBlank()) song.id else song.path}_$index" }
+            ) { index, song ->
+                val itemId = "${if (song.id.isNotBlank()) song.id else song.path}_$index"
 
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = song.title,
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = song.artist,
-                                color = Color.White.copy(alpha = 0.6f),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredEntranceEffect(index = index, offsetY = 14.dp, key = "pl:$itemId")
+                        .liquidGlass(cornerRadius = 16.dp, alpha = 0.06f, refractBackdrop = false)
+                        .clickable {
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                            val ctxId = if (selected is SelectedPlaylist.Custom) selected.playlist.id.toString() else (selected as SelectedPlaylist.Smart).id
+                            viewModel.playbackManager.setPlaybackOriginContext("playlist", ctxId, playlistName)
+                            viewModel.playbackManager.setQueue(filteredSongs, index)
+                            onSongSelected()
                         }
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${index + 1}",
+                        color = Color.White.copy(alpha = 0.4f),
+                        fontSize = 12.sp,
+                        modifier = Modifier.width(24.dp),
+                        textAlign = TextAlign.Center
+                    )
 
-                        // Reorder controls when reorder mode is active
-                        if (isReorderMode && isCustom) {
-                            IconButton(
-                                onClick = {
-                                    view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                                    val swapped = customPlaylistSongs.swapElements(index, index - 1)
-                                    viewModel.reorderSongsInPlaylist(selected.playlist.id, swapped)
-                                },
-                                enabled = index > 0,
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(Icons.Default.ArrowUpward, contentDescription = "Move Up", tint = if (index > 0) Color.White else Color.White.copy(alpha = 0.2f), modifier = Modifier.size(16.dp))
-                            }
+                    SongArtwork(
+                        song = song,
+                        viewModel = viewModel,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
 
-                            IconButton(
-                                onClick = {
-                                    view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                                    val swapped = customPlaylistSongs.swapElements(index, index + 1)
-                                    viewModel.reorderSongsInPlaylist(selected.playlist.id, swapped)
-                                },
-                                enabled = index < customPlaylistSongs.size - 1,
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(Icons.Default.ArrowDownward, contentDescription = "Move Down", tint = if (index < customPlaylistSongs.size - 1) Color.White else Color.White.copy(alpha = 0.2f), modifier = Modifier.size(16.dp))
-                            }
-                        } else if (isCustom) {
-                            // Delete from playlist only
-                            IconButton(onClick = {
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = song.title,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = song.artist,
+                            color = Color.White.copy(alpha = 0.6f),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    // Reorder controls when reorder mode is active
+                    if (isReorderMode && isCustom) {
+                        IconButton(
+                            onClick = {
                                 view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                                val record = customPlaylistSongs.getOrNull(index)
-                                if (record != null) {
-                                    viewModel.removeSongFromPlaylistById(record.id)
-                                    Toast.makeText(context, "Removed from playlist", Toast.LENGTH_SHORT).show()
-                                }
-                            }) {
-                                Icon(imageVector = Icons.Default.Delete, contentDescription = "Remove", tint = Color.Red.copy(alpha = 0.6f), modifier = Modifier.size(20.dp))
-                            }
-                        } else {
-                            Text(
-                                text = song.formattedDuration,
-                                color = Color.White.copy(alpha = 0.5f),
-                                fontSize = 12.sp
-                            )
+                                val swapped = customPlaylistSongs.swapElements(index, index - 1)
+                                viewModel.reorderSongsInPlaylist(selected.playlist.id, swapped)
+                            },
+                            enabled = index > 0,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Default.ArrowUpward, contentDescription = "Move Up", tint = if (index > 0) Color.White else Color.White.copy(alpha = 0.2f), modifier = Modifier.size(16.dp))
                         }
+
+                        IconButton(
+                            onClick = {
+                                view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                val swapped = customPlaylistSongs.swapElements(index, index + 1)
+                                viewModel.reorderSongsInPlaylist(selected.playlist.id, swapped)
+                            },
+                            enabled = index < customPlaylistSongs.size - 1,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Default.ArrowDownward, contentDescription = "Move Down", tint = if (index < customPlaylistSongs.size - 1) Color.White else Color.White.copy(alpha = 0.2f), modifier = Modifier.size(16.dp))
+                        }
+                    } else if (isCustom) {
+                        // Delete from playlist only
+                        IconButton(onClick = {
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                            val record = customPlaylistSongs.getOrNull(index)
+                            if (record != null) {
+                                viewModel.removeSongFromPlaylistById(record.id)
+                                Toast.makeText(context, "Removed from playlist", Toast.LENGTH_SHORT).show()
+                            }
+                        }) {
+                            Icon(imageVector = Icons.Default.Delete, contentDescription = "Remove", tint = Color.Red.copy(alpha = 0.6f), modifier = Modifier.size(20.dp))
+                        }
+                    } else {
+                        Text(
+                            text = song.formattedDuration,
+                            color = Color.White.copy(alpha = 0.5f),
+                            fontSize = 12.sp
+                        )
                     }
                 }
             }
@@ -4524,21 +4703,38 @@ fun PlaylistDetailView(
 
 // --- Playlists Screen ---
 @Composable
-fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, bottomPadding: Dp = 110.dp) {
-    val playlists by viewModel.playlists.collectAsState()
-    val allSongs by viewModel.allSongs.collectAsState()
-    val favorites by viewModel.favorites.collectAsState()
-    val recentlyPlayed by viewModel.recentlyPlayed.collectAsState()
-    val mostPlayed by viewModel.mostPlayed.collectAsState()
+fun PlaylistsScreen(
+    viewModel: MusicViewModel,
+    onSongSelected: () -> Unit,
+    bottomPadding: Dp = 110.dp,
+    isTabActive: Boolean = true,
+    onNestedDetailStateChanged: (Boolean) -> Unit = {}
+) {
+    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val allSongs by viewModel.allSongs.collectAsStateWithLifecycle()
+    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+    val recentlyPlayed by viewModel.recentlyPlayed.collectAsStateWithLifecycle()
+    val mostPlayed by viewModel.mostPlayed.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val view = androidx.compose.ui.platform.LocalView.current
 
-    var selectedPlaylist by remember { mutableStateOf<SelectedPlaylist?>(null) }
+    var selectedPlaylistKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
     var isPlaylistReorderMode by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var isCommunityDetailOpen by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+
+    val latestOnNestedDetailStateChanged by rememberUpdatedState(onNestedDetailStateChanged)
+    LaunchedEffect(isTabActive, selectedPlaylistKey, isPlaylistReorderMode, isCommunityDetailOpen) {
+        latestOnNestedDetailStateChanged(
+            isTabActive && (selectedPlaylistKey != null || isPlaylistReorderMode || isCommunityDetailOpen)
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestOnNestedDetailStateChanged(false) }
+    }
 
     // Dynamic smart playlist songs computation
     val favoriteSongs = remember(favorites) {
@@ -4553,10 +4749,12 @@ fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, botto
         mostPlayed.map { it.toSong() }
     }
 
-    val recentlyAddedSongs = remember(allSongs) {
-        allSongs.sortedByDescending {
-            try { File(it.path).lastModified() } catch (e: Exception) { 0L }
-        }.take(30)
+    val recentlyAddedSongs by produceState(initialValue = emptyList<Song>(), key1 = allSongs) {
+        value = withContext(Dispatchers.IO) {
+            allSongs.sortedByDescending {
+                try { File(it.path).lastModified() } catch (e: Exception) { 0L }
+            }.take(30)
+        }
     }
 
     val neverPlayedSongs = remember(allSongs, recentlyPlayed) {
@@ -4568,58 +4766,91 @@ fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, botto
         recentlyPlayed.map { it.toSong() }.take(15)
     }
 
+    val favBrush = remember { Brush.linearGradient(colors = listOf(Color(0xFFEF4444), Color(0xFFB91C1C))) }
+    val recentBrush = remember { Brush.linearGradient(colors = listOf(Color(0xFF14B8A6), Color(0xFF0F766E))) }
+    val mostBrush = remember { Brush.linearGradient(colors = listOf(Color(0xFFF59E0B), Color(0xFFB45309))) }
+    val addedBrush = remember { Brush.linearGradient(colors = listOf(Color(0xFF8B5CF6), Color(0xFF6D28D9))) }
+    val lastBrush = remember { Brush.linearGradient(colors = listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))) }
+    val neverBrush = remember { Brush.linearGradient(colors = listOf(Color(0xFF6B7280), Color(0xFF374151))) }
+
     // List of Smart Playlists
-    val smartPlaylists = listOf(
-        SelectedPlaylist.Smart(
-            id = "favorites",
-            name = "Favorites",
-            songs = favoriteSongs,
-            icon = Icons.Default.Favorite,
-            brush = Brush.linearGradient(colors = listOf(Color(0xFFEF4444), Color(0xFFB91C1C)))
-        ),
-        SelectedPlaylist.Smart(
-            id = "recent",
-            name = "Recently Played",
-            songs = recentSongs,
-            icon = Icons.Default.History,
-            brush = Brush.linearGradient(colors = listOf(Color(0xFF14B8A6), Color(0xFF0F766E)))
-        ),
-        SelectedPlaylist.Smart(
-            id = "most",
-            name = "Most Played",
-            songs = mostPlayedSongs,
-            icon = Icons.Default.Star,
-            brush = Brush.linearGradient(colors = listOf(Color(0xFFF59E0B), Color(0xFFB45309)))
-        ),
-        SelectedPlaylist.Smart(
-            id = "added",
-            name = "Recently Added",
-            songs = recentlyAddedSongs,
-            icon = Icons.Default.CalendarToday,
-            brush = Brush.linearGradient(colors = listOf(Color(0xFF8B5CF6), Color(0xFF6D28D9)))
-        ),
-        SelectedPlaylist.Smart(
-            id = "last",
-            name = "Last Played",
-            songs = lastPlayedSongs,
-            icon = Icons.Default.PlayArrow,
-            brush = Brush.linearGradient(colors = listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8)))
-        ),
-        SelectedPlaylist.Smart(
-            id = "never",
-            name = "Never Played",
-            songs = neverPlayedSongs,
-            icon = Icons.Default.MusicNote,
-            brush = Brush.linearGradient(colors = listOf(Color(0xFF6B7280), Color(0xFF374151)))
+    val smartPlaylists = remember(
+        favoriteSongs,
+        recentSongs,
+        mostPlayedSongs,
+        recentlyAddedSongs,
+        lastPlayedSongs,
+        neverPlayedSongs
+    ) {
+        listOf(
+            SelectedPlaylist.Smart(
+                id = "favorites",
+                name = "Favorites",
+                songs = favoriteSongs,
+                icon = Icons.Default.Favorite,
+                brush = favBrush
+            ),
+            SelectedPlaylist.Smart(
+                id = "recent",
+                name = "Recently Played",
+                songs = recentSongs,
+                icon = Icons.Default.History,
+                brush = recentBrush
+            ),
+            SelectedPlaylist.Smart(
+                id = "most",
+                name = "Most Played",
+                songs = mostPlayedSongs,
+                icon = Icons.Default.Star,
+                brush = mostBrush
+            ),
+            SelectedPlaylist.Smart(
+                id = "added",
+                name = "Recently Added",
+                songs = recentlyAddedSongs,
+                icon = Icons.Default.CalendarToday,
+                brush = addedBrush
+            ),
+            SelectedPlaylist.Smart(
+                id = "last",
+                name = "Last Played",
+                songs = lastPlayedSongs,
+                icon = Icons.Default.PlayArrow,
+                brush = lastBrush
+            ),
+            SelectedPlaylist.Smart(
+                id = "never",
+                name = "Never Played",
+                songs = neverPlayedSongs,
+                icon = Icons.Default.MusicNote,
+                brush = neverBrush
+            )
         )
-    )
+    }
+
+    val selectedPlaylist = remember(selectedPlaylistKey, smartPlaylists, playlists) {
+        val key = selectedPlaylistKey ?: return@remember null
+        when {
+            key.startsWith("smart:") -> {
+                val id = key.removePrefix("smart:")
+                smartPlaylists.firstOrNull { it.id == id }
+            }
+            key.startsWith("custom:") -> {
+                val id = key.removePrefix("custom:").toLongOrNull() ?: return@remember null
+                val entity = playlists.firstOrNull { it.id == id } ?: return@remember null
+                SelectedPlaylist.Custom(entity, emptyList())
+            }
+            else -> null
+        }
+    }
 
     if (selectedPlaylist != null) {
         PlaylistDetailView(
-            selected = selectedPlaylist!!,
+            selected = selectedPlaylist,
             viewModel = viewModel,
-            onBack = { selectedPlaylist = null },
-            onSongSelected = onSongSelected
+            onBack = { selectedPlaylistKey = null },
+            onSongSelected = onSongSelected,
+            isBackEnabled = isTabActive
         )
     } else {
         // Create Custom Playlist Dialog
@@ -4722,16 +4953,22 @@ fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, botto
         }
 
         // Filter search logic
-        val filteredSmartPlaylists = smartPlaylists.filter {
-            it.name.contains(searchQuery, ignoreCase = true)
+        val filteredSmartPlaylists = remember(smartPlaylists, searchQuery) {
+            if (searchQuery.isBlank()) smartPlaylists
+            else smartPlaylists.filter { it.name.contains(searchQuery, ignoreCase = true) }
         }
 
-        val filteredCustomPlaylists = playlists.filter {
-            it.name.contains(searchQuery, ignoreCase = true)
+        val filteredCustomPlaylists = remember(playlists, searchQuery) {
+            if (searchQuery.isBlank()) playlists
+            else playlists.filter { it.name.contains(searchQuery, ignoreCase = true) }
         }
 
         // Sub-Tab Switcher: My Playlists vs Community Mixes
-        var playlistSubTab by remember { mutableStateOf(0) }
+        var playlistSubTab by rememberSaveable { mutableIntStateOf(0) }
+
+        BackHandler(enabled = isTabActive && isPlaylistReorderMode) {
+            isPlaylistReorderMode = false
+        }
 
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
@@ -4813,7 +5050,9 @@ fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, botto
             if (playlistSubTab == 1) {
                 CommunityPlaylistsView(
                     viewModel = viewModel,
-                    onSongSelected = onSongSelected
+                    onSongSelected = onSongSelected,
+                    onDetailOpenChanged = { isOpen -> isCommunityDetailOpen = isOpen },
+                    isBackEnabled = isTabActive
                 )
             } else {
                 LazyColumn(
@@ -4902,7 +5141,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, botto
                                     .background(smart.brush)
                                     .clickable {
                                         view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                                        selectedPlaylist = smart
+                                        selectedPlaylistKey = "smart:${smart.id}"
                                     }
                                     .padding(14.dp)
                             ) {
@@ -4953,22 +5192,45 @@ fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, botto
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(140.dp)
-                            .liquidGlass(cornerRadius = 24.dp, alpha = 0.05f),
+                            .padding(vertical = 8.dp)
+                            .liquidGlass(cornerRadius = 24.dp, alpha = 0.06f)
+                            .padding(24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = if (searchQuery.isNotEmpty()) "No matching playlists found" else "No custom playlists yet",
-                            color = Color.White.copy(alpha = 0.4f)
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlaylistAdd,
+                                contentDescription = null,
+                                tint = Color(0xFFC084FC),
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = if (searchQuery.isNotEmpty()) "No matching playlists found" else "No playlists created yet",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = if (searchQuery.isNotEmpty()) "Try a different search term." else "Tap 'Create Playlist' above to start your custom collection.",
+                                color = Color.White.copy(alpha = 0.5f),
+                                fontSize = 12.sp,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             } else {
                 itemsIndexed(filteredCustomPlaylists, key = { _, playlist -> playlist.id }) { index, playlist ->
                     // Gather songs in the playlist to show proper Cover Collage, song count, and duration
                     val playlistSongsFlow = remember(playlist.id) { viewModel.getPlaylistSongs(playlist.id) }
-                    val playlistSongsList by playlistSongsFlow.collectAsState(initial = emptyList())
-                    val songsList = playlistSongsList.map { it.toSong() }
+                    val playlistSongsList by playlistSongsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+                    val songsList = remember(playlistSongsList) { playlistSongsList.map { it.toSong() } }
 
                     Row(
                         modifier = Modifier
@@ -4977,7 +5239,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel, onSongSelected: () -> Unit, botto
                             .liquidGlass(cornerRadius = 20.dp, alpha = 0.08f)
                             .clickable {
                                 view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                                selectedPlaylist = SelectedPlaylist.Custom(playlist, songsList)
+                                selectedPlaylistKey = "custom:${playlist.id}"
                             }
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -5046,11 +5308,12 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     var showAboutDialog by remember { mutableStateOf(false) }
-    val currentUser by viewModel.currentUser.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isAdmin = currentUser?.isAdmin == true && currentUser?.email?.equals(com.example.firebase.FirebaseManager.ADMIN_EMAIL, ignoreCase = true) == true
-    val audioCacheSize by viewModel.audioCacheSize.collectAsState()
-    val artworkCacheSize by viewModel.artworkCacheSize.collectAsState()
-    val totalDisposableCacheSize by viewModel.totalDisposableCacheSize.collectAsState()
+    val audioCacheSize by viewModel.audioCacheSize.collectAsStateWithLifecycle()
+    val artworkCacheSize by viewModel.artworkCacheSize.collectAsStateWithLifecycle()
+    val totalDisposableCacheSize by viewModel.totalDisposableCacheSize.collectAsStateWithLifecycle()
+    val settingsWrappedStatus by viewModel.wrappedCoordinator.publicationStatus.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         viewModel.refreshCacheSize()
@@ -5230,6 +5493,14 @@ fun SettingsScreen(
             }
         }
 
+        if (settingsWrappedStatus.isAnyWrappedAvailable) {
+            item {
+                SettingRow(Icons.Default.AutoAwesome, "Music Wrapped & History") {
+                    viewModel.setScreen("wrapped_history")
+                }
+            }
+        }
+
         item {
             SettingRow(Icons.Default.Info, "About Glass Music") {
                 showAboutDialog = true
@@ -5257,13 +5528,17 @@ fun SettingsScreen(
 
     if (showAboutDialog) {
         val context = LocalContext.current
+        CompositionLocalProvider(
+            LocalContentGlassBackdrop provides null,
+            LocalAmbientGlassBackdrop provides null
+        ) {
         AlertDialog(
             onDismissRequest = { showAboutDialog = false },
             properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
             modifier = Modifier
                 .padding(24.dp)
                 .widthIn(max = 330.dp)
-                .liquidGlass(cornerRadius = 28.dp, alpha = 0.16f),
+                .liquidGlass(cornerRadius = 28.dp, alpha = 0.18f, refractBackdrop = false),
             title = null,
             text = {
                 Column(
@@ -5350,7 +5625,8 @@ fun SettingsScreen(
                                 cornerRadius = 16.dp,
                                 borderWidth = 0.75.dp,
                                 alpha = 0.10f,
-                                level = GlassLevel.SECONDARY
+                                level = GlassLevel.SECONDARY,
+                                isNestedGlass = true
                             )
                             .clickable {
                                 try {
@@ -5437,6 +5713,7 @@ fun SettingsScreen(
             containerColor = Color.Transparent,
             tonalElevation = 0.dp
         )
+        }
     }
 }
 
@@ -5477,8 +5754,8 @@ fun SettingRow(
 @Composable
 fun OnlineStreamingSettingsCard(viewModel: MusicViewModel) {
     val context = LocalContext.current
-    val supabaseStatus by viewModel.supabaseStatus.collectAsState()
-    val currentUser by viewModel.currentUser.collectAsState()
+    val supabaseStatus by viewModel.supabaseStatus.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isAdmin = currentUser?.isAdmin == true && currentUser?.email?.equals(com.example.firebase.FirebaseManager.ADMIN_EMAIL, ignoreCase = true) == true
     if (!isAdmin) return
 
@@ -5709,13 +5986,17 @@ fun OnlineStreamingSettingsCard(viewModel: MusicViewModel) {
         var editKey by remember { mutableStateOf(com.example.data.SupabaseConfig.getSupabaseAnonKey()) }
         var editR2 by remember { mutableStateOf(com.example.data.SupabaseConfig.getR2PublicBaseUrl()) }
 
+        CompositionLocalProvider(
+            LocalContentGlassBackdrop provides null,
+            LocalAmbientGlassBackdrop provides null
+        ) {
         AlertDialog(
             onDismissRequest = { showConfigDialog = false },
             properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
             modifier = Modifier
                 .padding(20.dp)
                 .widthIn(max = 360.dp)
-                .liquidGlass(cornerRadius = 28.dp, alpha = 0.18f),
+                .liquidGlass(cornerRadius = 28.dp, alpha = 0.22f, refractBackdrop = false),
             title = {
                 Text("Supabase & R2 Settings", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             },
@@ -5796,6 +6077,7 @@ fun OnlineStreamingSettingsCard(viewModel: MusicViewModel) {
             containerColor = Color(0xFF0F172A).copy(alpha = 0.95f),
             tonalElevation = 0.dp
         )
+        }
     }
 }
 
@@ -5803,20 +6085,38 @@ fun OnlineStreamingSettingsCard(viewModel: MusicViewModel) {
 @Composable
 fun MiniPlayer(viewModel: MusicViewModel, onClick: () -> Unit) {
     val view = androidx.compose.ui.platform.LocalView.current
-    val currentSong by viewModel.playbackManager.currentSong.collectAsState()
-    val isPlaying by viewModel.playbackManager.isPlaying.collectAsState()
+    val currentSong by viewModel.playbackManager.currentSong.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.playbackManager.isPlaying.collectAsStateWithLifecycle()
+    val miniDragChannel = remember { FluidDragChannel(0f) }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 6.dp)
-            .pressScaleEffect(0.99f)
-            .liquidGlass(cornerRadius = 26.dp, borderWidth = 1.dp, alpha = 0.98f, level = GlassLevel.FLOATING, tintColor = Color(0xFF140A1E))
-            .clickable {
-                view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                onClick()
-            }
+            .miniPlayerSwipeToExpand(
+                dragChannel = miniDragChannel,
+                onExpand = onClick
+            )
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    val dragY = miniDragChannel.value
+                    val dragUpPx = (-dragY).coerceAtLeast(0f)
+                    val expandFrac = GesturePhysics.computeNormalizedProgress(dragUpPx, 44.dp.toPx())
+                    val s = 1f + (expandFrac * 0.016f)
+                    translationY = dragY
+                    scaleX = s
+                    scaleY = s
+                }
+                .pressScaleEffect(0.99f)
+                .liquidGlass(cornerRadius = 26.dp, borderWidth = 1.dp, alpha = 0.18f, level = GlassLevel.FLOATING, tintColor = Color(0xFF140A1E))
+                .clickable {
+                    GestureHaptics.performConfirm(view)
+                    onClick()
+                }
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -5909,7 +6209,8 @@ fun MiniPlayer(viewModel: MusicViewModel, onClick: () -> Unit) {
                 },
                 size = 40.dp,
                 iconSize = 22.dp,
-                borderWidth = 1.dp
+                borderWidth = 1.dp,
+                isNestedGlass = true
             )
 
             AnimatedSkipButton(
@@ -5926,31 +6227,41 @@ fun MiniPlayer(viewModel: MusicViewModel, onClick: () -> Unit) {
             viewModel = viewModel,
             modifier = Modifier.align(Alignment.BottomStart)
         )
+        }
     }
 }
 
 @Composable
 fun MiniPlayerProgressBar(viewModel: MusicViewModel, modifier: Modifier = Modifier) {
-    val progress by viewModel.playbackManager.currentProgress.collectAsState()
-    val duration by viewModel.playbackManager.duration.collectAsState()
+    val progress by viewModel.playbackManager.currentProgress.collectAsStateWithLifecycle()
+    val duration by viewModel.playbackManager.duration.collectAsStateWithLifecycle()
     val progressPercent = if (duration > 0) (progress.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
 
     if (duration > 0) {
         Box(
             modifier = modifier
-                .fillMaxWidth(progressPercent)
+                .fillMaxWidth()
                 .height(2.5.dp)
                 .clip(RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp))
-                .background(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color(0xFFC084FC),
-                            Color(0xFFE879F9),
-                            Color.White
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = progressPercent
+                        transformOrigin = TransformOrigin(0f, 0.5f)
+                    }
+                    .background(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color(0xFFC084FC),
+                                Color(0xFFE879F9),
+                                Color.White
+                            )
                         )
                     )
-                )
-        )
+            )
+        }
     }
 }
 
@@ -5965,7 +6276,8 @@ fun AnimatedPlayPauseButton(
     tintColor: Color = Color.White,
     containerColor: Color = Color(0xFFC084FC),
     borderWidth: Dp = 1.2.dp,
-    level: GlassLevel = GlassLevel.FLOATING
+    level: GlassLevel = GlassLevel.FLOATING,
+    isNestedGlass: Boolean = false
 ) {
     val view = androidx.compose.ui.platform.LocalView.current
     val playProgress by animateFloatAsState(
@@ -5993,9 +6305,10 @@ fun AnimatedPlayPauseButton(
             .liquidGlass(
                 cornerRadius = size / 2,
                 borderWidth = borderWidth,
-                alpha = 0.20f,
+                alpha = 0.22f,
                 level = level,
-                tintColor = containerColor
+                tintColor = containerColor,
+                isNestedGlass = isNestedGlass
             )
             .clickable {
                 view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
@@ -6066,7 +6379,7 @@ fun AnimatedSkipButton(
         modifier
             .size(size)
             .pressScaleEffect(0.982f)
-            .liquidGlass(cornerRadius = size / 2, alpha = 0.08f, level = GlassLevel.SECONDARY)
+            .liquidGlass(cornerRadius = size / 2, alpha = 0.14f, level = GlassLevel.SECONDARY, refractBackdrop = true)
     } else {
         modifier
             .size(size)
@@ -6570,42 +6883,95 @@ fun AnimatedHeartButton(
 @Composable
 fun FullScreenPlayerScreen(
     viewModel: MusicViewModel,
-    onMinimize: () -> Unit
+    isExpanded: Boolean = true,
+    onMinimize: () -> Unit,
+    onInteractiveDismissComplete: () -> Unit = onMinimize
 ) {
     val view = androidx.compose.ui.platform.LocalView.current
-    val currentSong by viewModel.playbackManager.currentSong.collectAsState()
-    val isPlaying by viewModel.playbackManager.isPlaying.collectAsState()
-    val isShuffle by viewModel.playbackManager.isShuffle.collectAsState()
-    val isRepeat by viewModel.playbackManager.isRepeat.collectAsState()
-    val playbackSpeed by viewModel.playbackManager.playbackSpeed.collectAsState()
-    val lrcLines by viewModel.lrcLines.collectAsState()
-    val isLyricsSynced by viewModel.isLyricsSynced.collectAsState()
-    val rawLyrics by viewModel.currentLyrics.collectAsState()
-    val playbackError by viewModel.playbackManager.playbackErrorMessage.collectAsState()
+    val playerScope = rememberCoroutineScope()
+    val currentSong by viewModel.playbackManager.currentSong.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.playbackManager.isPlaying.collectAsStateWithLifecycle()
+    val isShuffle by viewModel.playbackManager.isShuffle.collectAsStateWithLifecycle()
+    val isRepeat by viewModel.playbackManager.isRepeat.collectAsStateWithLifecycle()
+    val playbackSpeed by viewModel.playbackManager.playbackSpeed.collectAsStateWithLifecycle()
+    val lrcLines by viewModel.lrcLines.collectAsStateWithLifecycle()
+    val isLyricsSynced by viewModel.isLyricsSynced.collectAsStateWithLifecycle()
+    val rawLyrics by viewModel.currentLyrics.collectAsStateWithLifecycle()
+    val playbackError by viewModel.playbackManager.playbackErrorMessage.collectAsStateWithLifecycle()
 
-    val artworkColor by viewModel.artworkColor.collectAsState()
-    val artworkColorSecondary by viewModel.artworkColorSecondary.collectAsState()
-    val artworkColorTertiary by viewModel.artworkColorTertiary.collectAsState()
+    val artworkColor by viewModel.artworkColor.collectAsStateWithLifecycle()
+    val artworkColorSecondary by viewModel.artworkColorSecondary.collectAsStateWithLifecycle()
+    val artworkColorTertiary by viewModel.artworkColorTertiary.collectAsStateWithLifecycle()
 
-    val playerAmbientSpec = tween<Color>(
-        durationMillis = 2400,
-        easing = FastOutSlowInEasing
-    )
+    val ambientPalette = remember(artworkColor, artworkColorSecondary, artworkColorTertiary) {
+        buildDynamicPlayerAmbientPalette(
+            primary = artworkColor,
+            secondary = artworkColorSecondary,
+            tertiary = artworkColorTertiary
+        )
+    }
 
-    val animatedBgColorPrimary by animateColorAsState(
-        targetValue = artworkColor,
+    val playerAmbientSpec = remember {
+        tween<Color>(
+            durationMillis = 1200,
+            easing = FastOutSlowInEasing
+        )
+    }
+
+    val animatedBaseTopState = animateColorAsState(
+        targetValue = ambientPalette.baseTop,
         animationSpec = playerAmbientSpec,
-        label = "player_bg_primary"
+        label = "player_bg_base_top"
     )
-    val animatedBgColorSecondary by animateColorAsState(
-        targetValue = artworkColorSecondary,
+    val animatedBaseMidState = animateColorAsState(
+        targetValue = ambientPalette.baseMid,
         animationSpec = playerAmbientSpec,
-        label = "player_bg_secondary"
+        label = "player_bg_base_mid"
     )
-    val animatedBgColorTertiary by animateColorAsState(
-        targetValue = artworkColorTertiary,
+    val animatedBaseBottomState = animateColorAsState(
+        targetValue = ambientPalette.baseBottom,
         animationSpec = playerAmbientSpec,
-        label = "player_bg_tertiary"
+        label = "player_bg_base_bottom"
+    )
+    val animatedPrimaryGlowState = animateColorAsState(
+        targetValue = ambientPalette.primaryGlow,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_primary_glow"
+    )
+    val animatedSecondaryToneState = animateColorAsState(
+        targetValue = ambientPalette.secondaryTone,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_secondary_tone"
+    )
+    val animatedAccentHighlightState = animateColorAsState(
+        targetValue = ambientPalette.accentHighlight,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_accent_highlight"
+    )
+    val animatedBottomDepthState = animateColorAsState(
+        targetValue = ambientPalette.bottomDepth,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_bottom_depth"
+    )
+    val animatedAccentTintState = animateColorAsState(
+        targetValue = ambientPalette.accentTint,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_accent_tint"
+    )
+    val animatedAccentSecondaryState = animateColorAsState(
+        targetValue = ambientPalette.accentSecondary,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_accent_secondary"
+    )
+    val animatedPlayButtonTintState = animateColorAsState(
+        targetValue = ambientPalette.playButtonTint,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_play_button_tint"
+    )
+    val animatedControlBorderTintState = animateColorAsState(
+        targetValue = ambientPalette.controlBorderTint,
+        animationSpec = playerAmbientSpec,
+        label = "player_bg_control_border_tint"
     )
 
     var showFxSheet by remember { mutableStateOf(false) }
@@ -6616,120 +6982,98 @@ fun FullScreenPlayerScreen(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showSongInfoDialog by remember { mutableStateOf(false) }
 
+    val playerDragChannel = remember { FluidDragChannel(0f) }
+    val playerPredictiveBackProgress = remember { Animatable(0f) }
+    var playerPredictiveEdgeSign by remember { mutableFloatStateOf(1f) }
+    var playerContainerHeightPx by remember { mutableFloatStateOf(0f) }
+    val latestOnMinimize by rememberUpdatedState(onMinimize)
+    val latestOnInteractiveDismissComplete by rememberUpdatedState(onInteractiveDismissComplete)
+
+    LaunchedEffect(isExpanded) {
+        if (isExpanded) {
+            playerDragChannel.snapImmediate(playerScope, 0f)
+            playerPredictiveBackProgress.snapTo(0f)
+        }
+    }
+
+    val hasAnyPlayerOverlay = showFxSheet || showSleepTimerSheet || showMoreActionsSheet ||
+        showEditMetadataDialog || showDeleteDialog || showSongInfoDialog
+
+    PredictiveBackHandler(enabled = isExpanded) { progress ->
+        try {
+            progress.collect { backEvent ->
+                playerPredictiveEdgeSign = if (backEvent.swipeEdge == 1) -1f else 1f
+                playerPredictiveBackProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
+            }
+            playerPredictiveBackProgress.snapTo(0f)
+            if (showLyricsView) {
+                showLyricsView = false
+            } else {
+                latestOnMinimize()
+            }
+        } catch (e: CancellationException) {
+            playerPredictiveBackProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = GestureSprings.PredictiveBackRecover
+            )
+            throw e
+        }
+    }
+
+    // Outer stationary hit box avoids translationY feedback loops during continuous vertical drag
     Box(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { playerContainerHeightPx = it.height.toFloat() }
+            .playerVerticalDismissGesture(
+                enabled = isExpanded && !hasAnyPlayerOverlay,
+                dragChannel = playerDragChannel,
+                containerHeightPx = { playerContainerHeightPx },
+                onInteractiveDismissComplete = latestOnInteractiveDismissComplete
+            )
     ) {
-        // Real-Time Dynamic Blurred Backdrop for Player Screen
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF020512))
+                .graphicsLayer {
+                    val dragY = playerDragChannel.value.coerceAtLeast(0f)
+                    val backP = playerPredictiveBackProgress.value
+                    val backY = backP * 56.dp.toPx()
+                    translationY = dragY + backY
+                    translationX = backP * 24.dp.toPx() * playerPredictiveEdgeSign
+                    val dragScale = if (size.height > 0f) {
+                        1f - ((dragY / size.height).coerceIn(0f, 1f) * 0.032f)
+                    } else 1f
+                    val backScale = 1f - (backP * 0.045f)
+                    scaleX = dragScale * backScale
+                    scaleY = dragScale * backScale
+                    alpha = GesturePhysics.computePlayerCollapseAlpha(dragY, size.height) * (1f - backP * 0.12f)
+                }
         ) {
-            val infiniteTransition = rememberInfiniteTransition(label = "player_liquid_bg")
-            
-            val blob1X by infiniteTransition.animateFloat(
-                initialValue = 0.1f,
-                targetValue = 0.35f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(14000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "player_blob1_x"
-            )
-            val blob1Y by infiniteTransition.animateFloat(
-                initialValue = 0.2f,
-                targetValue = 0.4f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(16000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "player_blob1_y"
-            )
-            
-            val blob2X by infiniteTransition.animateFloat(
-                initialValue = 0.9f,
-                targetValue = 0.65f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(18000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "player_blob2_x"
-            )
-            val blob2Y by infiniteTransition.animateFloat(
-                initialValue = 0.8f,
-                targetValue = 0.55f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(15000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "player_blob2_y"
-            )
-
-            val blob3X by infiniteTransition.animateFloat(
-                initialValue = 0.35f,
-                targetValue = 0.6f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(20000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "player_blob3_x"
-            )
-            val blob3Y by infiniteTransition.animateFloat(
-                initialValue = 0.7f,
-                targetValue = 0.4f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(17000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "player_blob3_y"
-            )
-
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .dynamicBlur(36f)
-            ) {
-                // Primary blob (atmospheric)
-                drawCircle(
-                    color = animatedBgColorPrimary.copy(alpha = 0.20f),
-                    radius = size.width * 0.75f,
-                    center = Offset(size.width * blob1X, size.height * blob1Y)
-                )
-                // Secondary blob
-                drawCircle(
-                    color = animatedBgColorSecondary.copy(alpha = 0.16f),
-                    radius = size.width * 0.70f,
-                    center = Offset(size.width * blob2X, size.height * blob2Y)
-                )
-                // Tertiary blob
-                drawCircle(
-                    color = animatedBgColorTertiary.copy(alpha = 0.14f),
-                    radius = size.width * 0.65f,
-                    center = Offset(size.width * blob3X, size.height * blob3Y)
-                )
-            }
-
-            // Dark luxury contrast overlay
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xFF040612).copy(alpha = 0.45f),
-                                Color(0xFF040612).copy(alpha = 0.75f),
-                                Color(0xFF020309).copy(alpha = 0.94f)
-                            )
-                        )
-                    )
-            )
-        }
+        val playerBackdropState = rememberLiquidGlassBackdropState()
+        // Real-Time Artwork-Derived Dynamic Ambient Backdrop for Player Screen
+        PlayerArtworkAmbientBackdrop(
+            isExpanded = isExpanded,
+            backdropState = playerBackdropState,
+            baseTopState = animatedBaseTopState,
+            baseMidState = animatedBaseMidState,
+            baseBottomState = animatedBaseBottomState,
+            primaryGlowState = animatedPrimaryGlowState,
+            secondaryToneState = animatedSecondaryToneState,
+            accentHighlightState = animatedAccentHighlightState,
+            bottomDepthState = animatedBottomDepthState
+        )
+        CompositionLocalProvider(
+            LocalContentGlassBackdrop provides playerBackdropState,
+            LocalAmbientGlassBackdrop provides playerBackdropState,
+            LocalAmbientAccentColor provides animatedAccentTintState.value
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(24.dp),
+                .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -6750,8 +7094,8 @@ fun FullScreenPlayerScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("PLAYING FROM", fontSize = 11.sp, color = Color.White.copy(alpha = 0.4f), fontWeight = FontWeight.Bold)
-                    Text(currentSong?.album ?: "Unknown Album", fontSize = 14.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("PLAYING FROM", fontSize = 11.sp, color = Color.White.copy(alpha = 0.48f), fontWeight = FontWeight.Bold)
+                    Text(currentSong?.album ?: "Unknown Album", fontSize = 14.sp, color = Color.White.copy(alpha = 0.94f), fontWeight = FontWeight.Bold)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     AnimatedTactileIconButton(
@@ -6781,11 +7125,11 @@ fun FullScreenPlayerScreen(
                 AnimatedContent(
                     targetState = showLyricsView,
                     transitionSpec = {
-                        (fadeIn(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
-                         scaleIn(animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing), initialScale = 0.98f))
+                        (fadeIn(animationSpec = tween(durationMillis = 220, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))) +
+                         scaleIn(animationSpec = spring(dampingRatio = 0.88f, stiffness = 420f), initialScale = 0.975f))
                             .togetherWith(
-                                fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
-                                scaleOut(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing), targetScale = 0.98f)
+                                fadeOut(animationSpec = tween(durationMillis = 170, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))) +
+                                scaleOut(animationSpec = spring(dampingRatio = 0.92f, stiffness = 420f), targetScale = 0.975f)
                             )
                     },
                     label = "artwork_lyrics_switch"
@@ -6838,8 +7182,12 @@ fun FullScreenPlayerScreen(
                                 }
                             )
                             Spacer(modifier = Modifier.height(16.dp))
-                            // Real-Time Canvas Audio Visualizer
-                            CanvasAudioVisualizer(isPlaying = isPlaying)
+                            // Real-Time Canvas Audio Visualizer (synchronized with current artwork palette)
+                            CanvasAudioVisualizer(
+                                isPlaying = isPlaying,
+                                primaryAccent = animatedAccentTintState.value,
+                                secondaryAccent = animatedAccentSecondaryState.value
+                            )
                         }
                     }
                 }
@@ -6868,25 +7216,26 @@ fun FullScreenPlayerScreen(
                     Spacer(modifier = Modifier.height(3.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (currentSong?.isOnline == true) {
+                            val badgeAccent = animatedControlBorderTintState.value
                             Box(
                                 modifier = Modifier
                                     .padding(end = 6.dp)
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xFF38BDF8).copy(alpha = 0.20f))
-                                    .border(0.5.dp, Color(0xFF38BDF8).copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                    .background(animatedAccentTintState.value.copy(alpha = 0.16f))
+                                    .border(0.5.dp, badgeAccent.copy(alpha = 0.44f), RoundedCornerShape(6.dp))
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(
                                         imageVector = Icons.Default.CloudQueue,
                                         contentDescription = "Online Stream",
-                                        tint = Color(0xFF38BDF8),
+                                        tint = badgeAccent,
                                         modifier = Modifier.size(11.dp)
                                     )
                                     Spacer(modifier = Modifier.width(3.dp))
                                     Text(
                                         text = "STREAM",
-                                        color = Color(0xFF38BDF8),
+                                        color = badgeAccent,
                                         fontSize = 9.sp,
                                         fontWeight = FontWeight.Bold,
                                         letterSpacing = 0.5.sp
@@ -6908,10 +7257,8 @@ fun FullScreenPlayerScreen(
                 }
 
                 if (currentSong != null) {
-                    val favorites by viewModel.favorites.collectAsState()
-                    val isFav = remember(favorites, currentSong) {
-                        favorites.any { it.songPath == currentSong?.path }
-                    }
+                    val favoritePaths by viewModel.favoritePaths.collectAsStateWithLifecycle()
+                    val isFav = currentSong?.path in favoritePaths
                     AnimatedHeartButton(
                         isFavorite = isFav,
                         onToggle = {
@@ -6938,8 +7285,11 @@ fun FullScreenPlayerScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Progress Slider
-            PlayerProgressScrubber(viewModel = viewModel)
+            // Progress Slider (synchronized with current artwork accent)
+            PlayerProgressScrubber(
+                viewModel = viewModel,
+                accentColor = animatedAccentTintState.value
+            )
 
             // Primary Playback Buttons Row
             Row(
@@ -6951,7 +7301,8 @@ fun FullScreenPlayerScreen(
                     isShuffle = isShuffle,
                     onToggle = {
                         viewModel.playbackManager.toggleShuffle()
-                    }
+                    },
+                    activeColor = animatedAccentTintState.value
                 )
 
                 AnimatedSkipButton(
@@ -6969,6 +7320,7 @@ fun FullScreenPlayerScreen(
                     },
                     size = 76.dp,
                     iconSize = 38.dp,
+                    containerColor = animatedPlayButtonTintState.value,
                     borderWidth = 1.5.dp
                 )
 
@@ -6984,16 +7336,19 @@ fun FullScreenPlayerScreen(
                     isRepeat = isRepeat,
                     onToggle = {
                         viewModel.playbackManager.toggleRepeat()
-                    }
+                    },
+                    activeColor = animatedAccentTintState.value
                 )
             }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Speed & Timer Utilities Bar with Responsive Separated Controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(cornerRadius = 20.dp, alpha = 0.08f, level = GlassLevel.SECONDARY)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .liquidGlass(cornerRadius = 20.dp, alpha = 0.14f, level = GlassLevel.SECONDARY, refractBackdrop = true)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -7001,8 +7356,8 @@ fun FullScreenPlayerScreen(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(18.dp))
                         .pressScaleEffect(0.97f)
                         .clickable {
                             view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
@@ -7014,7 +7369,7 @@ fun FullScreenPlayerScreen(
                             }
                             viewModel.playbackManager.setPlaybackSpeed(nextSpeed)
                         }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -7033,7 +7388,8 @@ fun FullScreenPlayerScreen(
                             color = Color.White,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -7041,27 +7397,28 @@ fun FullScreenPlayerScreen(
                 // Subtle vertical divider for physical separation
                 Box(
                     modifier = Modifier
+                        .padding(horizontal = 4.dp)
                         .width(1.dp)
-                        .height(20.dp)
+                        .height(18.dp)
                         .background(Color.White.copy(alpha = 0.10f))
                 )
 
                 // Sleep Timer control
-                val remainingMs by viewModel.playbackManager.sleepTimeRemaining.collectAsState()
-                val stopOnCurrentSongEnd by viewModel.playbackManager.stopOnCurrentSongEnd.collectAsState()
+                val remainingMs by viewModel.playbackManager.sleepTimeRemaining.collectAsStateWithLifecycle()
+                val stopOnCurrentSongEnd by viewModel.playbackManager.stopOnCurrentSongEnd.collectAsStateWithLifecycle()
                 val isTimerActive = remainingMs > 0 || stopOnCurrentSongEnd
 
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(18.dp))
                         .pressScaleEffect(0.97f)
                         .clickable {
                             view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
                             showSleepTimerSheet = true
                         }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -7071,13 +7428,13 @@ fun FullScreenPlayerScreen(
                         Icon(
                             imageVector = Icons.Default.Timer,
                             contentDescription = "Sleep Timer",
-                            tint = if (isTimerActive) Color(0xFFC084FC) else Color.White.copy(alpha = 0.7f),
+                            tint = if (isTimerActive) animatedAccentTintState.value else Color.White.copy(alpha = 0.72f),
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (stopOnCurrentSongEnd) "Song End" else if (remainingMs > 0) formatMs(remainingMs) else "Off",
-                            color = if (isTimerActive) Color(0xFFC084FC) else Color.White,
+                            color = if (isTimerActive) animatedAccentTintState.value else Color.White,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -7087,53 +7444,61 @@ fun FullScreenPlayerScreen(
                 }
             }
         }
-
-        // Equalizer & Audio FX Bottom Sheet Dialog
-        if (showFxSheet) {
-            AudioFxDialog(viewModel = viewModel, onDismiss = { showFxSheet = false })
         }
 
-        // Sleep Timer Selection Dialog
-        if (showSleepTimerSheet) {
-            SleepTimerDialog(viewModel = viewModel, onDismiss = { showSleepTimerSheet = false })
-        }
+        // Modal sheets/dialogs render in separate Dialog windows — clear backdrop locals
+        CompositionLocalProvider(
+            LocalContentGlassBackdrop provides null,
+            LocalAmbientGlassBackdrop provides null
+        ) {
+            // Equalizer & Audio FX Bottom Sheet Dialog
+            if (showFxSheet) {
+                AudioFxDialog(viewModel = viewModel, onDismiss = { showFxSheet = false })
+            }
 
-        if (showMoreActionsSheet && currentSong != null) {
-            NowPlayingMoreActionsSheet(
-                song = currentSong!!,
-                viewModel = viewModel,
-                onDismiss = { showMoreActionsSheet = false },
-                onEditMetadata = { showEditMetadataDialog = true },
-                onDeleteSong = { showDeleteDialog = true },
-                onShowSongInfo = { showSongInfoDialog = true }
-            )
-        }
+            // Sleep Timer Selection Dialog
+            if (showSleepTimerSheet) {
+                SleepTimerDialog(viewModel = viewModel, onDismiss = { showSleepTimerSheet = false })
+            }
 
-        if (showEditMetadataDialog && currentSong != null) {
-            EditMetadataDialog(
-                song = currentSong!!,
-                viewModel = viewModel,
-                onDismiss = { showEditMetadataDialog = false }
-            )
-        }
+            if (showMoreActionsSheet && currentSong != null) {
+                NowPlayingMoreActionsSheet(
+                    song = currentSong!!,
+                    viewModel = viewModel,
+                    onDismiss = { showMoreActionsSheet = false },
+                    onEditMetadata = { showEditMetadataDialog = true },
+                    onDeleteSong = { showDeleteDialog = true },
+                    onShowSongInfo = { showSongInfoDialog = true }
+                )
+            }
 
-        if (showDeleteDialog && currentSong != null) {
-            DeleteSongConfirmationDialog(
-                song = currentSong!!,
-                viewModel = viewModel,
-                onConfirm = {
-                    showDeleteDialog = false
-                    onMinimize()
-                },
-                onDismiss = { showDeleteDialog = false }
-            )
-        }
+            if (showEditMetadataDialog && currentSong != null) {
+                EditMetadataDialog(
+                    song = currentSong!!,
+                    viewModel = viewModel,
+                    onDismiss = { showEditMetadataDialog = false }
+                )
+            }
 
-        if (showSongInfoDialog && currentSong != null) {
-            SongInfoDialog(
-                song = currentSong!!,
-                onDismiss = { showSongInfoDialog = false }
-            )
+            if (showDeleteDialog && currentSong != null) {
+                DeleteSongConfirmationDialog(
+                    song = currentSong!!,
+                    viewModel = viewModel,
+                    onConfirm = {
+                        showDeleteDialog = false
+                        onMinimize()
+                    },
+                    onDismiss = { showDeleteDialog = false }
+                )
+            }
+
+            if (showSongInfoDialog && currentSong != null) {
+                SongInfoDialog(
+                    song = currentSong!!,
+                    onDismiss = { showSongInfoDialog = false }
+                )
+            }
+        }
         }
     }
 }
@@ -7150,28 +7515,76 @@ fun RotatingGlassArtwork(
     onSwipeUp: () -> Unit = {},
     onSwipeDown: () -> Unit = {}
 ) {
-    var scale by remember { mutableFloatStateOf(1f) }
-    var dragOffsetX by remember { mutableFloatStateOf(0f) }
-    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    val view = androidx.compose.ui.platform.LocalView.current
+    val density = LocalDensity.current
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val scope = rememberCoroutineScope()
+    val cooldownGuard = remember { SwipeCooldownGuard(cooldownMs = 220L) }
 
-    val animatedDragX by animateFloatAsState(
-        targetValue = dragOffsetX,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMedium),
-        label = "artwork_drag_x"
-    )
-    val animatedDragY by animateFloatAsState(
-        targetValue = dragOffsetY,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMedium),
-        label = "artwork_drag_y"
-    )
+    val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnSwipeLeft by rememberUpdatedState(onSwipeLeft)
+    val latestOnSwipeRight by rememberUpdatedState(onSwipeRight)
+    val latestOnSwipeUp by rememberUpdatedState(onSwipeUp)
+    val latestOnSwipeDown by rememberUpdatedState(onSwipeDown)
+
+    val dragX = remember { FluidDragChannel(0f) }
+    val dragY = remember { FluidDragChannel(0f) }
+    // -1 = swiped left (next), +1 = swiped right (previous), 0 = neutral crossfade
+    var trackSwipeDirection by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(song?.path) {
+        if (trackSwipeDirection != 0) {
+            delay(360)
+            trackSwipeDirection = 0
+        }
+    }
+
+    val thresholds = GesturePhysics.DEFAULT_THRESHOLDS
+    val swipeDistancePx = with(density) { thresholds.artworkSwipeDistanceDp.dp.toPx() }
+    val swipeVelocityPx = with(density) { thresholds.artworkSwipeVelocityDpPerSec.dp.toPx() }
+    val minDragForVelocityPx = with(density) { thresholds.artworkMinDragForVelocityDp.dp.toPx() }
+    val freeHorizontalDragPx = with(density) { 44.dp.toPx() }
+    val maxHorizontalOverflowPx = with(density) { 82.dp.toPx() }
+    val freeUpDragPx = with(density) { 30.dp.toPx() }
+    val maxUpOverflowPx = with(density) { 54.dp.toPx() }
+    val maxVelocityPx = with(density) { 4200.dp.toPx() }
 
     val breathScale = remember { Animatable(1f) }
     val glowOpacity = remember { Animatable(0.4f) }
-    val artworkColor by viewModel.artworkColor.collectAsState()
-    val animatedArtworkColor by animateColorAsState(
-        targetValue = artworkColor,
-        animationSpec = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
-        label = "rotating_artwork_color"
+    val artworkColor by viewModel.artworkColor.collectAsStateWithLifecycle()
+    val artworkColorSecondary by viewModel.artworkColorSecondary.collectAsStateWithLifecycle()
+    val artworkColorTertiary by viewModel.artworkColorTertiary.collectAsStateWithLifecycle()
+    val ambientPalette = remember(artworkColor, artworkColorSecondary, artworkColorTertiary) {
+        buildDynamicPlayerAmbientPalette(
+            primary = artworkColor,
+            secondary = artworkColorSecondary,
+            tertiary = artworkColorTertiary
+        )
+    }
+    val animatedPrimaryGlow by animateColorAsState(
+        targetValue = ambientPalette.primaryGlow,
+        animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+        label = "rotating_artwork_primary_glow"
+    )
+    val animatedAccentHighlight by animateColorAsState(
+        targetValue = ambientPalette.accentHighlight,
+        animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+        label = "rotating_artwork_accent_highlight"
+    )
+    val animatedSecondaryTone by animateColorAsState(
+        targetValue = ambientPalette.secondaryTone,
+        animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+        label = "rotating_artwork_secondary_tone"
+    )
+    val animatedBottomDepth by animateColorAsState(
+        targetValue = ambientPalette.bottomDepth,
+        animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+        label = "rotating_artwork_bottom_depth"
+    )
+    val animatedControlBorderTint by animateColorAsState(
+        targetValue = ambientPalette.controlBorderTint,
+        animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+        label = "rotating_artwork_border_tint"
     )
 
     LaunchedEffect(isPlaying) {
@@ -7209,29 +7622,244 @@ fun RotatingGlassArtwork(
         verticalArrangement = Arrangement.Center,
         modifier = Modifier.fillMaxWidth()
     ) {
+        // Stationary gesture wrapper prevents translation/rotation feedback loops
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(280.dp)
+            modifier = Modifier
+                .size(280.dp)
+                .pointerInput(touchSlop) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val pointerId = down.id
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, down.position)
+                        val detentX = GestureDetentTracker(engageThresholdPx = swipeDistancePx)
+                        val detentY = GestureDetentTracker(engageThresholdPx = swipeDistancePx * 0.88f)
+
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var rawOffsetX = 0f
+                        var rawOffsetY = 0f
+                        var baseOffsetX = 0f
+                        var baseOffsetY = 0f
+                        var lockedAxis = SwipeAxis.NONE
+                        var movedBeyondSlop = false
+                        var cancelled = false
+
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: event.changes.firstOrNull()
+                            if (change == null) {
+                                cancelled = true
+                                break
+                            }
+                            if (!change.pressed) {
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                break
+                            }
+
+                            val delta = change.positionChange()
+                            totalDx += delta.x
+                            totalDy += delta.y
+
+                            if (lockedAxis == SwipeAxis.NONE) {
+                                if (change.isConsumed) {
+                                    cancelled = true
+                                    break
+                                }
+                                if (kotlin.math.hypot(totalDx.toDouble(), totalDy.toDouble()) >= touchSlop) {
+                                    movedBeyondSlop = true
+                                }
+                                val detected = GesturePhysics.detectLockedAxis(
+                                    totalDx = totalDx,
+                                    totalDy = totalDy,
+                                    touchSlopPx = touchSlop,
+                                    biasRatio = thresholds.axisLockRatio
+                                )
+                                when {
+                                    detected == SwipeAxis.HORIZONTAL -> {
+                                        lockedAxis = SwipeAxis.HORIZONTAL
+                                        baseOffsetX = dragX.beginDrag()
+                                        rawOffsetX = totalDx
+                                        change.consume()
+                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                        val rubberX = GesturePhysics.computeElasticDragOffset(
+                                            rawOffsetPx = baseOffsetX + rawOffsetX,
+                                            freeTravelPx = freeHorizontalDragPx,
+                                            maxOverflowPx = maxHorizontalOverflowPx,
+                                            tightness = 1.0f
+                                        )
+                                        dragX.updateDrag(rubberX)
+                                        if (detentX.update(kotlin.math.abs(rawOffsetX))) {
+                                            GestureHaptics.performThresholdDetent(view)
+                                        }
+                                    }
+                                    detected == SwipeAxis.VERTICAL && totalDy < 0f -> {
+                                        // Swipe up opens Lyrics panel
+                                        lockedAxis = SwipeAxis.VERTICAL
+                                        baseOffsetY = dragY.beginDrag().coerceAtMost(0f)
+                                        rawOffsetY = totalDy
+                                        change.consume()
+                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                        val rubberY = GesturePhysics.computeElasticDragOffset(
+                                            rawOffsetPx = (baseOffsetY + rawOffsetY).coerceAtMost(0f),
+                                            freeTravelPx = freeUpDragPx,
+                                            maxOverflowPx = maxUpOverflowPx,
+                                            tightness = 1.1f
+                                        )
+                                        dragY.updateDrag(rubberY)
+                                        if (detentY.update(kotlin.math.abs(rawOffsetY))) {
+                                            GestureHaptics.performThresholdDetent(view)
+                                        }
+                                    }
+                                    detected == SwipeAxis.VERTICAL && totalDy > 0f -> {
+                                        // Leave downward swipe unconsumed so FullScreenPlayerScreen collapses smoothly
+                                        cancelled = true
+                                        break
+                                    }
+                                }
+                            } else if (lockedAxis == SwipeAxis.HORIZONTAL) {
+                                change.consume()
+                                rawOffsetX += delta.x
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                val rubberX = GesturePhysics.computeElasticDragOffset(
+                                    rawOffsetPx = baseOffsetX + rawOffsetX,
+                                    freeTravelPx = freeHorizontalDragPx,
+                                    maxOverflowPx = maxHorizontalOverflowPx,
+                                    tightness = 1.0f
+                                )
+                                dragX.updateDrag(rubberX)
+                                if (detentX.update(kotlin.math.abs(rawOffsetX))) {
+                                    GestureHaptics.performThresholdDetent(view)
+                                }
+                            } else if (lockedAxis == SwipeAxis.VERTICAL) {
+                                change.consume()
+                                rawOffsetY += delta.y
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                val clampedUp = (baseOffsetY + rawOffsetY).coerceAtMost(0f)
+                                val rubberY = GesturePhysics.computeElasticDragOffset(
+                                    rawOffsetPx = clampedUp,
+                                    freeTravelPx = freeUpDragPx,
+                                    maxOverflowPx = maxUpOverflowPx,
+                                    tightness = 1.1f
+                                )
+                                dragY.updateDrag(rubberY)
+                                if (detentY.update(kotlin.math.abs(rawOffsetY))) {
+                                    GestureHaptics.performThresholdDetent(view)
+                                }
+                            }
+                        }
+
+                        var releaseVx = 0f
+                        var releaseVy = 0f
+
+                        if (!cancelled) {
+                            val vel = velocityTracker.calculateVelocity()
+                            releaseVx = GesturePhysics.clampReleaseVelocity(vel.x, maxVelocityPx)
+                            releaseVy = GesturePhysics.clampReleaseVelocity(vel.y, maxVelocityPx)
+                            when (lockedAxis) {
+                                SwipeAxis.HORIZONTAL -> {
+                                    val dir = GesturePhysics.evaluateSwipeDirection(
+                                        totalDx = rawOffsetX,
+                                        totalDy = 0f,
+                                        vx = releaseVx,
+                                        vy = 0f,
+                                        distanceThresholdPx = swipeDistancePx,
+                                        velocityThresholdPxPerSec = swipeVelocityPx,
+                                        minDragForVelocityPx = minDragForVelocityPx,
+                                        allowLeft = true,
+                                        allowRight = true,
+                                        allowUp = false,
+                                        allowDown = false,
+                                        biasRatio = 1.0f
+                                    )
+                                    if (dir == SwipeDirection.LEFT && cooldownGuard.tryConsume()) {
+                                        if (!detentX.isEngaged) GestureHaptics.performConfirm(view)
+                                        trackSwipeDirection = -1
+                                        latestOnSwipeLeft()
+                                    } else if (dir == SwipeDirection.RIGHT && cooldownGuard.tryConsume()) {
+                                        if (!detentX.isEngaged) GestureHaptics.performConfirm(view)
+                                        trackSwipeDirection = 1
+                                        latestOnSwipeRight()
+                                    }
+                                }
+                                SwipeAxis.VERTICAL -> {
+                                    val dir = GesturePhysics.evaluateSwipeDirection(
+                                        totalDx = 0f,
+                                        totalDy = rawOffsetY,
+                                        vx = 0f,
+                                        vy = releaseVy,
+                                        distanceThresholdPx = swipeDistancePx * 0.88f,
+                                        velocityThresholdPxPerSec = swipeVelocityPx,
+                                        minDragForVelocityPx = minDragForVelocityPx,
+                                        allowLeft = false,
+                                        allowRight = false,
+                                        allowUp = true,
+                                        allowDown = false,
+                                        biasRatio = 1.0f
+                                    )
+                                    if (dir == SwipeDirection.UP && cooldownGuard.tryConsume()) {
+                                        if (!detentY.isEngaged) GestureHaptics.performConfirm(view)
+                                        latestOnSwipeUp()
+                                    }
+                                }
+                                SwipeAxis.NONE -> {
+                                    if (!movedBeyondSlop) {
+                                        latestOnClick()
+                                    }
+                                }
+                            }
+                        }
+
+                        if (dragX.value != 0f) {
+                            dragX.settleTo(
+                                scope = scope,
+                                targetPx = 0f,
+                                velocityPxPerSec = releaseVx * 0.45f,
+                                animationSpec = GestureSprings.ArtworkReturn
+                            )
+                        }
+                        if (dragY.value != 0f) {
+                            dragY.settleTo(
+                                scope = scope,
+                                targetPx = 0f,
+                                velocityPxPerSec = releaseVy * 0.45f,
+                                animationSpec = GestureSprings.ArtworkReturn
+                            )
+                        }
+                    }
+                }
         ) {
-            // Backlight dynamic liquid atmospheric glow halo
-            Box(
+            // Backlight artwork-derived atmospheric glow halo (rendered behind preserved 260.dp artwork)
+            Spacer(
                 modifier = Modifier
                     .size(260.dp)
                     .graphicsLayer {
-                        scaleX = breathScale.value * 1.08f
-                        scaleY = breathScale.value * 1.08f
-                        translationX = animatedDragX * 0.35f
-                        translationY = animatedDragY * 0.35f
-                        alpha = (glowOpacity.value * 0.65f).coerceIn(0f, 1f)
+                        scaleX = breathScale.value * 1.06f
+                        scaleY = breathScale.value * 1.06f
+                        translationX = dragX.value * 0.35f
+                        translationY = dragY.value * 0.35f
+                        alpha = (glowOpacity.value * 0.74f).coerceIn(0f, 1f)
                     }
-                    .background(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                animatedArtworkColor.copy(alpha = 0.35f),
-                                Color.Transparent
-                            )
+                    .drawWithCache {
+                        val haloRadius = size.width * 0.90f
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val haloBrush = Brush.radialGradient(
+                            0.0f to animatedAccentHighlight.copy(alpha = 0.30f),
+                            0.36f to animatedPrimaryGlow.copy(alpha = 0.26f),
+                            0.68f to animatedSecondaryTone.copy(alpha = 0.12f),
+                            1.0f to Color.Transparent,
+                            center = center,
+                            radius = haloRadius
                         )
-                    )
+                        onDrawBehind {
+                            drawCircle(
+                                brush = haloBrush,
+                                radius = haloRadius,
+                                center = center
+                            )
+                        }
+                    }
             )
 
             // Main Floating Glass Artwork Card with Smooth Physics Gestures
@@ -7239,98 +7867,107 @@ fun RotatingGlassArtwork(
                 modifier = Modifier
                     .size(260.dp)
                     .graphicsLayer {
-                        scaleX = scale * breathScale.value
-                        scaleY = scale * breathScale.value
-                        translationX = animatedDragX
-                        translationY = animatedDragY
-                        rotationZ = (animatedDragX / 22f).coerceIn(-8f, 8f)
-                    }
-                    .pointerInput(song?.path) {
-                        detectDragGestures(
-                            onDragStart = { },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                dragOffsetX = (dragOffsetX + dragAmount.x).coerceIn(-180f, 180f)
-                                dragOffsetY = (dragOffsetY + dragAmount.y).coerceIn(-180f, 180f)
-                            },
-                            onDragEnd = {
-                                val threshold = 55f
-                                val absX = kotlin.math.abs(dragOffsetX)
-                                val absY = kotlin.math.abs(dragOffsetY)
-                                if (absX > threshold && absX > absY * 1.25f) {
-                                    if (dragOffsetX < 0) {
-                                        onSwipeLeft()
-                                    } else {
-                                        onSwipeRight()
-                                    }
-                                } else if (absY > threshold && absY > absX * 1.25f) {
-                                    if (dragOffsetY < 0) {
-                                        onSwipeUp()
-                                    } else {
-                                        onSwipeDown()
-                                    }
-                                } else if (absX < 20f && absY < 20f) {
-                                    onClick()
-                                }
-                                dragOffsetX = 0f
-                                dragOffsetY = 0f
-                            },
-                            onDragCancel = {
-                                dragOffsetX = 0f
-                                dragOffsetY = 0f
-                            }
-                        )
+                        val dx = dragX.value
+                        val dy = dragY.value
+                        val dragFrac = GesturePhysics.computeNormalizedProgress(dx, swipeDistancePx)
+                        val dragScale = 1f - (dragFrac * 0.03f)
+                        scaleX = breathScale.value * dragScale
+                        scaleY = breathScale.value * dragScale
+                        translationX = dx
+                        translationY = dy
+                        rotationZ = (dx / 24.dp.toPx() * 2.2f).coerceIn(-7f, 7f)
                     }
                     .shadow(
-                        elevation = 14.dp,
+                        elevation = 18.dp,
                         shape = RoundedCornerShape(32.dp),
-                        ambientColor = animatedArtworkColor.copy(alpha = 0.28f),
-                        spotColor = Color.Black.copy(alpha = 0.45f)
+                        ambientColor = animatedPrimaryGlow.copy(alpha = 0.42f),
+                        spotColor = animatedBottomDepth.copy(alpha = 0.65f)
                     )
                     .clip(RoundedCornerShape(32.dp))
                     .border(
                         width = 0.75.dp,
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.28f),
+                                lerp(Color.White, animatedControlBorderTint, 0.22f).copy(alpha = 0.32f),
                                 Color.White.copy(alpha = 0.10f),
-                                Color.White.copy(alpha = 0.03f)
+                                animatedPrimaryGlow.copy(alpha = 0.14f)
                             ),
                             start = Offset(0f, 0f),
                             end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)
                         ),
                         shape = RoundedCornerShape(32.dp)
                     )
-                    .drawWithContent {
-                        drawContent()
-                        // Top-left physical glass inner highlight reflection
-                        drawRect(
-                            brush = Brush.linearGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = 0.12f),
-                                    Color.White.copy(alpha = 0.04f),
-                                    Color.Transparent
-                                ),
-                                start = Offset(0f, 0f),
-                                end = Offset(size.width * 0.65f, size.height * 0.45f)
-                            )
+                    .drawWithCache {
+                        val highlightBrush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.12f),
+                                Color.White.copy(alpha = 0.04f),
+                                Color.Transparent
+                            ),
+                            start = Offset(0f, 0f),
+                            end = Offset(size.width * 0.65f, size.height * 0.45f)
                         )
+                        onDrawWithContent {
+                            drawContent()
+                            // Top-left physical glass inner highlight reflection
+                            drawRect(brush = highlightBrush)
+                        }
                     },
                 contentAlignment = Alignment.Center
             ) {
-                // Safe zoom reset
-                LaunchedEffect(scale) {
-                    if (scale > 1f) {
-                        delay(220)
-                        scale = 1f
-                    }
-                }
-
                 AnimatedContent(
                     targetState = song,
                     transitionSpec = {
-                        fadeIn(animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing)) togetherWith
-                        fadeOut(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing))
+                        when (trackSwipeDirection) {
+                            -1 -> {
+                                // Swiped left -> Next track glides in from right with spring physics
+                                (slideInHorizontally(
+                                    animationSpec = GestureSprings.ArtworkContentSlide,
+                                    initialOffsetX = { fullWidth -> (fullWidth * 0.30f).toInt() }
+                                ) + fadeIn(
+                                    animationSpec = GestureSprings.ArtworkContentFade
+                                ) + scaleIn(
+                                    animationSpec = GestureSprings.ArtworkContentScale,
+                                    initialScale = 0.93f
+                                )).togetherWith(
+                                    slideOutHorizontally(
+                                        animationSpec = GestureSprings.ArtworkContentSlide,
+                                        targetOffsetX = { fullWidth -> (-fullWidth * 0.28f).toInt() }
+                                    ) + fadeOut(
+                                        animationSpec = tween(durationMillis = 190, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))
+                                    ) + scaleOut(
+                                        animationSpec = GestureSprings.ArtworkContentScale,
+                                        targetScale = 0.93f
+                                    )
+                                )
+                            }
+                            1 -> {
+                                // Swiped right -> Previous track glides in from left with spring physics
+                                (slideInHorizontally(
+                                    animationSpec = GestureSprings.ArtworkContentSlide,
+                                    initialOffsetX = { fullWidth -> (-fullWidth * 0.30f).toInt() }
+                                ) + fadeIn(
+                                    animationSpec = GestureSprings.ArtworkContentFade
+                                ) + scaleIn(
+                                    animationSpec = GestureSprings.ArtworkContentScale,
+                                    initialScale = 0.93f
+                                )).togetherWith(
+                                    slideOutHorizontally(
+                                        animationSpec = GestureSprings.ArtworkContentSlide,
+                                        targetOffsetX = { fullWidth -> (fullWidth * 0.28f).toInt() }
+                                    ) + fadeOut(
+                                        animationSpec = tween(durationMillis = 190, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))
+                                    ) + scaleOut(
+                                        animationSpec = GestureSprings.ArtworkContentScale,
+                                        targetScale = 0.93f
+                                    )
+                                )
+                            }
+                            else -> {
+                                fadeIn(animationSpec = tween(durationMillis = 320, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))) togetherWith
+                                fadeOut(animationSpec = tween(durationMillis = 240, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)))
+                            }
+                        }
                     },
                     label = "full_player_artwork_crossfade",
                     modifier = Modifier.fillMaxSize()
@@ -7342,7 +7979,8 @@ fun RotatingGlassArtwork(
                             modifier = Modifier
                                 .size(260.dp)
                                 .clip(RoundedCornerShape(32.dp)),
-                            placeholderFontSize = 72.sp
+                            placeholderFontSize = 72.sp,
+                            crossfadeDurationMs = 160
                         )
                     } else {
                         Image(
@@ -7364,10 +8002,11 @@ fun RotatingGlassArtwork(
 @Composable
 fun PlayerProgressScrubber(
     viewModel: MusicViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    accentColor: Color = LocalAmbientAccentColor.current
 ) {
-    val progress by viewModel.playbackManager.currentProgress.collectAsState()
-    val duration by viewModel.playbackManager.duration.collectAsState()
+    val progress by viewModel.playbackManager.currentProgress.collectAsStateWithLifecycle()
+    val duration by viewModel.playbackManager.duration.collectAsStateWithLifecycle()
 
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
@@ -7385,8 +8024,10 @@ fun PlayerProgressScrubber(
         progress.coerceIn(0L, if (safeDuration > 0) safeDuration else Long.MAX_VALUE)
     }
 
-    val formattedProgress = remember(displayProgressMs) { formatMs(displayProgressMs) }
-    val formattedDuration = remember(safeDuration) { formatMs(safeDuration) }
+    val displaySeconds = displayProgressMs / 1000L
+    val formattedProgress = remember(displaySeconds) { formatMs(displaySeconds * 1000L) }
+    val safeDurationSeconds = safeDuration / 1000L
+    val formattedDuration = remember(safeDurationSeconds) { formatMs(safeDuration) }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Slider(
@@ -7401,8 +8042,8 @@ fun PlayerProgressScrubber(
                 isDragging = false
             },
             colors = SliderDefaults.colors(
-                activeTrackColor = Color(0xFFC084FC),
-                inactiveTrackColor = Color.White.copy(alpha = 0.15f),
+                activeTrackColor = accentColor,
+                inactiveTrackColor = Color.White.copy(alpha = 0.14f),
                 thumbColor = Color.White
             )
         )
@@ -7410,15 +8051,19 @@ fun PlayerProgressScrubber(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = formattedProgress, color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
-            Text(text = formattedDuration, color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
+            Text(text = formattedProgress, color = Color.White.copy(alpha = 0.56f), fontSize = 12.sp)
+            Text(text = formattedDuration, color = Color.White.copy(alpha = 0.56f), fontSize = 12.sp)
         }
     }
 }
 
 // --- Canvas Audio Visualizer ---
 @Composable
-fun CanvasAudioVisualizer(isPlaying: Boolean) {
+fun CanvasAudioVisualizer(
+    isPlaying: Boolean,
+    primaryAccent: Color = LocalAmbientAccentColor.current,
+    secondaryAccent: Color = primaryAccent.copy(alpha = 0.78f)
+) {
     if (!isPlaying) {
         // Resting static wave to save GPU & CPU cycles when paused
         Canvas(
@@ -7430,7 +8075,7 @@ fun CanvasAudioVisualizer(isPlaying: Boolean) {
             val width = size.width
             val midY = size.height / 2f
             drawLine(
-                color = Color(0xFFC084FC).copy(alpha = 0.20f),
+                color = primaryAccent.copy(alpha = 0.24f),
                 start = Offset(0f, midY),
                 end = Offset(width, midY),
                 strokeWidth = 2.dp.toPx()
@@ -7454,6 +8099,9 @@ fun CanvasAudioVisualizer(isPlaying: Boolean) {
     val path2 = remember { Path() }
     val path3 = remember { Path() }
     val reusablePaths = remember { listOf(path1, path2, path3) }
+    val wave0Color = primaryAccent.copy(alpha = 0.58f)
+    val wave1Color = secondaryAccent.copy(alpha = 0.36f)
+    val wave2Color = lerp(primaryAccent, Color.White, 0.35f).copy(alpha = 0.18f)
 
     Canvas(
         modifier = Modifier
@@ -7465,13 +8113,8 @@ fun CanvasAudioVisualizer(isPlaying: Boolean) {
         val height = size.height
         val midY = height / 2f
 
-        // Draw multiple overlapping glowing fluid sine-waves
+        // Draw multiple overlapping glowing fluid sine-waves synchronized with artwork accents
         for (waveIndex in 0..2) {
-            val alpha = when (waveIndex) {
-                0 -> 0.45f
-                1 -> 0.3f
-                else -> 0.15f
-            }
             val amp = 15.dp.toPx() - (waveIndex * 4.dp.toPx())
             val freq = (2f * Math.PI.toFloat()) / width * (waveIndex + 1.2f)
 
@@ -7489,7 +8132,11 @@ fun CanvasAudioVisualizer(isPlaying: Boolean) {
 
             drawPath(
                 path = p,
-                color = if (waveIndex == 0) Color(0xFFC084FC).copy(alpha = alpha) else Color(0xFF22D3EE).copy(alpha = alpha),
+                color = when (waveIndex) {
+                    0 -> wave0Color
+                    1 -> wave1Color
+                    else -> wave2Color
+                },
                 style = Stroke(width = 2.dp.toPx())
             )
         }
@@ -7521,18 +8168,21 @@ fun AssociateLrcDialog(
         }
     }
     
-    // Scan parent directory for .lrc files
-    val localLrcFiles = remember(song.path) {
-        try {
-            val file = File(song.path)
-            val parent = file.parentFile
-            if (parent != null && parent.exists() && parent.isDirectory) {
-                parent.listFiles { f -> f.extension.lowercase() == "lrc" }?.toList() ?: emptyList()
-            } else {
+    // Scan parent directory for .lrc files off Main thread
+    var localLrcFiles by remember(song.path) { mutableStateOf<List<File>>(emptyList()) }
+    LaunchedEffect(song.path) {
+        localLrcFiles = withContext(Dispatchers.IO) {
+            try {
+                val file = File(song.path)
+                val parent = file.parentFile
+                if (parent != null && parent.exists() && parent.isDirectory) {
+                    parent.listFiles { f -> f.extension.lowercase() == "lrc" }?.toList() ?: emptyList()
+                } else {
+                    emptyList()
+                }
+            } catch (e: Exception) {
                 emptyList()
             }
-        } catch (e: Exception) {
-            emptyList()
         }
     }
 
@@ -7589,7 +8239,7 @@ fun AssociateLrcDialog(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .liquidGlass(cornerRadius = 12.dp, alpha = 0.08f)
+                                    .liquidGlass(cornerRadius = 12.dp, alpha = 0.12f, refractBackdrop = false)
                                     .clickable {
                                         viewModel.associateLrcFile(song, lrcFile.absolutePath) { success ->
                                             if (success) {
@@ -7697,17 +8347,30 @@ fun LyricsPanel(
     onSwipeRight: () -> Unit = {},
     onSwipeDown: () -> Unit = {}
 ) {
-    val rawLyrics by viewModel.currentLyrics.collectAsState()
-    val lrcLines by viewModel.lrcLines.collectAsState()
-    val isLyricsSynced by viewModel.isLyricsSynced.collectAsState()
-    val isGenerating by viewModel.isGeneratingLyrics.collectAsState()
-    val lyricsError by viewModel.lyricsError.collectAsState()
-    val currentProgress by viewModel.playbackManager.currentProgress.collectAsState()
-    val artworkColor by viewModel.artworkColor.collectAsState()
-    val artworkColorSecondary by viewModel.artworkColorSecondary.collectAsState()
+    val lyricsUiState by viewModel.lyricsUiState.collectAsStateWithLifecycle()
+    val rawLyrics by viewModel.currentLyrics.collectAsStateWithLifecycle()
+    val lrcLines by viewModel.lrcLines.collectAsStateWithLifecycle()
+    val isLyricsSynced by viewModel.isLyricsSynced.collectAsStateWithLifecycle()
+    val isGenerating by viewModel.isGeneratingLyrics.collectAsStateWithLifecycle()
+    val lyricsError by viewModel.lyricsError.collectAsStateWithLifecycle()
+    val artworkColor by viewModel.artworkColor.collectAsStateWithLifecycle()
+    val artworkColorSecondary by viewModel.artworkColorSecondary.collectAsStateWithLifecycle()
 
-    var lyricsDragOffsetX by remember { mutableFloatStateOf(0f) }
-    var lyricsDragOffsetY by remember { mutableFloatStateOf(0f) }
+    val lyricsDragX = remember { FluidDragChannel(0f) }
+    val lyricsDragY = remember { FluidDragChannel(0f) }
+    val lyricsScope = rememberCoroutineScope()
+    val lyricsDensity = LocalDensity.current
+    val lyricsTouchSlop = LocalViewConfiguration.current.touchSlop
+    val lyricsCooldown = remember { SwipeCooldownGuard(cooldownMs = 220L) }
+    val latestOnSwipeLeft by rememberUpdatedState(onSwipeLeft)
+    val latestOnSwipeRight by rememberUpdatedState(onSwipeRight)
+    val latestOnSwipeDown by rememberUpdatedState(onSwipeDown)
+
+    val lyricsThresholds = GesturePhysics.DEFAULT_THRESHOLDS
+    val lyricsSwipeDistancePx = with(lyricsDensity) { lyricsThresholds.lyricsSwipeDistanceDp.dp.toPx() }
+    val lyricsSwipeVelocityPx = with(lyricsDensity) { lyricsThresholds.lyricsSwipeVelocityDpPerSec.dp.toPx() }
+    val lyricsMinDragVelocityPx = with(lyricsDensity) { 22.dp.toPx() }
+    val lyricsMaxVelPx = with(lyricsDensity) { 4200.dp.toPx() }
 
     val animatedArtworkColor by animateColorAsState(
         targetValue = artworkColor,
@@ -7731,36 +8394,240 @@ fun LyricsPanel(
         )
     }
 
+    // Outer stationary wrapper prevents translation feedback jitter and lets LazyColumn consume vertical scroll first
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(28.dp))
-            .background(Color(0xFF09090B))
-    ) {
-        // Immersive Dynamic Artwork-Driven Accent Glow
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .dynamicBlur(90f)
-        ) {
-            drawCircle(
-                color = animatedArtworkColor.copy(alpha = 0.22f), // Dynamic Dominant Glow
-                radius = size.width * 0.7f,
-                center = Offset(size.width * 0.15f, size.height * 0.35f)
-            )
-            drawCircle(
-                color = animatedArtworkColorSecondary.copy(alpha = 0.18f), // Dynamic Secondary Glow
-                radius = size.width * 0.6f,
-                center = Offset(size.width * 0.85f, size.height * 0.75f)
-            )
-        }
+            .pointerInput(lyricsTouchSlop) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPosition(down.uptimeMillis, down.position)
+                    val detentX = GestureDetentTracker(engageThresholdPx = lyricsSwipeDistancePx)
+                    val detentY = GestureDetentTracker(engageThresholdPx = lyricsSwipeDistancePx)
 
-        // Apple-inspired Liquid Glass layer
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var rawDx = 0f
+                    var rawDy = 0f
+                    var baseDx = 0f
+                    var baseDy = 0f
+                    var lockedAxis = SwipeAxis.NONE
+                    var cancelled = false
+
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: event.changes.firstOrNull()
+                        if (change == null) {
+                            cancelled = true
+                            break
+                        }
+                        if (!change.pressed) {
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            break
+                        }
+
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+
+                        if (lockedAxis == SwipeAxis.NONE) {
+                            if (change.isConsumed) {
+                                cancelled = true
+                                break
+                            }
+                            val detected = GesturePhysics.detectLockedAxis(
+                                totalDx = totalDx,
+                                totalDy = totalDy,
+                                touchSlopPx = lyricsTouchSlop,
+                                biasRatio = lyricsThresholds.axisLockRatio
+                            )
+                            if (detected == SwipeAxis.HORIZONTAL) {
+                                lockedAxis = SwipeAxis.HORIZONTAL
+                                baseDx = lyricsDragX.beginDrag()
+                                rawDx = totalDx
+                                change.consume()
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                val elasticX = GesturePhysics.computeElasticDragOffset(
+                                    rawOffsetPx = baseDx + rawDx,
+                                    freeTravelPx = lyricsSwipeDistancePx * 0.70f,
+                                    maxOverflowPx = lyricsSwipeDistancePx * 0.85f,
+                                    tightness = 1.05f
+                                )
+                                lyricsDragX.updateDrag(elasticX)
+                                if (detentX.update(kotlin.math.abs(rawDx))) {
+                                    GestureHaptics.performThresholdDetent(view)
+                                }
+                            } else if (detected == SwipeAxis.VERTICAL && totalDy > 0f) {
+                                lockedAxis = SwipeAxis.VERTICAL
+                                baseDy = lyricsDragY.beginDrag().coerceAtLeast(0f)
+                                rawDy = totalDy
+                                change.consume()
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                val elasticY = GesturePhysics.computeElasticDragOffset(
+                                    rawOffsetPx = (baseDy + rawDy).coerceAtLeast(0f),
+                                    freeTravelPx = lyricsSwipeDistancePx * 0.75f,
+                                    maxOverflowPx = lyricsSwipeDistancePx * 1.05f,
+                                    tightness = 1.0f
+                                )
+                                lyricsDragY.updateDrag(elasticY)
+                                if (detentY.update(kotlin.math.abs(rawDy))) {
+                                    GestureHaptics.performThresholdDetent(view)
+                                }
+                            } else if (detected == SwipeAxis.VERTICAL && totalDy < 0f) {
+                                cancelled = true
+                                break
+                            }
+                        } else {
+                            change.consume()
+                            rawDx += delta.x
+                            rawDy += delta.y
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            if (lockedAxis == SwipeAxis.HORIZONTAL) {
+                                val elasticX = GesturePhysics.computeElasticDragOffset(
+                                    rawOffsetPx = baseDx + rawDx,
+                                    freeTravelPx = lyricsSwipeDistancePx * 0.70f,
+                                    maxOverflowPx = lyricsSwipeDistancePx * 0.85f,
+                                    tightness = 1.05f
+                                )
+                                lyricsDragX.updateDrag(elasticX)
+                                if (detentX.update(kotlin.math.abs(rawDx))) {
+                                    GestureHaptics.performThresholdDetent(view)
+                                }
+                            } else {
+                                val elasticY = GesturePhysics.computeElasticDragOffset(
+                                    rawOffsetPx = (baseDy + rawDy).coerceAtLeast(0f),
+                                    freeTravelPx = lyricsSwipeDistancePx * 0.75f,
+                                    maxOverflowPx = lyricsSwipeDistancePx * 1.05f,
+                                    tightness = 1.0f
+                                )
+                                lyricsDragY.updateDrag(elasticY)
+                                if (detentY.update(kotlin.math.abs(rawDy))) {
+                                    GestureHaptics.performThresholdDetent(view)
+                                }
+                            }
+                        }
+                    }
+
+                    var releaseVx = 0f
+                    var releaseVy = 0f
+
+                    if (!cancelled) {
+                        val vel = velocityTracker.calculateVelocity()
+                        releaseVx = GesturePhysics.clampReleaseVelocity(vel.x, lyricsMaxVelPx)
+                        releaseVy = GesturePhysics.clampReleaseVelocity(vel.y, lyricsMaxVelPx)
+                        when (lockedAxis) {
+                            SwipeAxis.VERTICAL -> {
+                                val dir = GesturePhysics.evaluateSwipeDirection(
+                                    totalDx = 0f,
+                                    totalDy = rawDy,
+                                    vx = 0f,
+                                    vy = releaseVy,
+                                    distanceThresholdPx = lyricsSwipeDistancePx,
+                                    velocityThresholdPxPerSec = lyricsSwipeVelocityPx,
+                                    minDragForVelocityPx = lyricsMinDragVelocityPx,
+                                    allowLeft = false,
+                                    allowRight = false,
+                                    allowUp = false,
+                                    allowDown = true,
+                                    biasRatio = 1.0f
+                                )
+                                if (dir == SwipeDirection.DOWN && lyricsCooldown.tryConsume()) {
+                                    if (!detentY.isEngaged) GestureHaptics.performConfirm(view)
+                                    latestOnSwipeDown()
+                                }
+                            }
+                            SwipeAxis.HORIZONTAL -> {
+                                val dir = GesturePhysics.evaluateSwipeDirection(
+                                    totalDx = rawDx,
+                                    totalDy = 0f,
+                                    vx = releaseVx,
+                                    vy = 0f,
+                                    distanceThresholdPx = lyricsSwipeDistancePx,
+                                    velocityThresholdPxPerSec = lyricsSwipeVelocityPx,
+                                    minDragForVelocityPx = lyricsMinDragVelocityPx,
+                                    allowLeft = true,
+                                    allowRight = true,
+                                    allowUp = false,
+                                    allowDown = false,
+                                    biasRatio = 1.0f
+                                )
+                                if (dir == SwipeDirection.LEFT && lyricsCooldown.tryConsume()) {
+                                    if (!detentX.isEngaged) GestureHaptics.performConfirm(view)
+                                    latestOnSwipeLeft()
+                                } else if (dir == SwipeDirection.RIGHT && lyricsCooldown.tryConsume()) {
+                                    if (!detentX.isEngaged) GestureHaptics.performConfirm(view)
+                                    latestOnSwipeRight()
+                                }
+                            }
+                            SwipeAxis.NONE -> Unit
+                        }
+                    }
+
+                    if (lyricsDragX.value != 0f) {
+                        lyricsDragX.settleTo(
+                            scope = lyricsScope,
+                            targetPx = 0f,
+                            velocityPxPerSec = releaseVx * 0.40f,
+                            animationSpec = GestureSprings.ArtworkReturn
+                        )
+                    }
+                    if (lyricsDragY.value != 0f) {
+                        lyricsDragY.settleTo(
+                            scope = lyricsScope,
+                            targetPx = 0f,
+                            velocityPxPerSec = releaseVy * 0.40f,
+                            animationSpec = GestureSprings.ArtworkReturn
+                        )
+                    }
+                }
+            }
+    ) {
+        val lyricsGlowBackdrop = rememberLiquidGlassBackdropState()
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .liquidGlass(cornerRadius = 28.dp, alpha = 0.08f)
-        )
+                .graphicsLayer {
+                    translationX = lyricsDragX.value * 0.35f
+                    translationY = lyricsDragY.value.coerceAtLeast(0f) * 0.55f
+                }
+                .clip(RoundedCornerShape(28.dp))
+                .background(Color(0xFF09090B))
+        ) {
+        // Immersive Dynamic Artwork-Driven Accent Glow captured for Liquid Glass refraction
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .liquidGlassBackdropSource(lyricsGlowBackdrop)
+                .background(Color(0xFF09090B))
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .dynamicBlur(90f)
+            ) {
+                drawCircle(
+                    color = animatedArtworkColor.copy(alpha = 0.22f), // Dynamic Dominant Glow
+                    radius = size.width * 0.7f,
+                    center = Offset(size.width * 0.15f, size.height * 0.35f)
+                )
+                drawCircle(
+                    color = animatedArtworkColorSecondary.copy(alpha = 0.18f), // Dynamic Secondary Glow
+                    radius = size.width * 0.6f,
+                    center = Offset(size.width * 0.85f, size.height * 0.75f)
+                )
+            }
+        }
+
+        // Apple-inspired Real Liquid Glass layer refracting artwork glow backdrop
+        CompositionLocalProvider(LocalContentGlassBackdrop provides lyricsGlowBackdrop) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .liquidGlass(cornerRadius = 28.dp, alpha = 0.18f, level = GlassLevel.FLOATING)
+            )
+        }
 
         Column(
             modifier = Modifier
@@ -7784,40 +8651,19 @@ fun LyricsPanel(
             }
 
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .pointerInput(song?.path) {
-                        detectDragGestures(
-                            onDragStart = { },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                lyricsDragOffsetX = (lyricsDragOffsetX + dragAmount.x).coerceIn(-160f, 160f)
-                                lyricsDragOffsetY = (lyricsDragOffsetY + dragAmount.y).coerceIn(-160f, 160f)
-                            },
-                            onDragEnd = {
-                                val threshold = 55f
-                                val absX = kotlin.math.abs(lyricsDragOffsetX)
-                                val absY = kotlin.math.abs(lyricsDragOffsetY)
-                                if (absY > threshold && lyricsDragOffsetY > 0 && absY > absX * 1.25f) {
-                                    onSwipeDown()
-                                } else if (absX > threshold && absX > absY * 1.25f) {
-                                    if (lyricsDragOffsetX < 0) onSwipeLeft() else onSwipeRight()
-                                }
-                                lyricsDragOffsetX = 0f
-                                lyricsDragOffsetY = 0f
-                            },
-                            onDragCancel = {
-                                lyricsDragOffsetX = 0f
-                                lyricsDragOffsetY = 0f
-                            }
-                        )
-                    },
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isLyricsSynced) "Karaoke Sync Mode" else "Static Text Lyrics",
+                        text = when (lyricsUiState) {
+                            is LyricsUiState.SyncedAvailable -> "Karaoke Sync Mode"
+                            is LyricsUiState.StaticAvailable -> "Static Text Lyrics"
+                            is LyricsUiState.Loading -> "Searching Lyrics..."
+                            is LyricsUiState.Generating -> "Generating AI Lyrics..."
+                            is LyricsUiState.Empty, is LyricsUiState.Idle -> "Static Text Lyrics"
+                        },
                         color = artworkColor, // Dynamic Active Highlight Color
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
@@ -7827,7 +8673,7 @@ fun LyricsPanel(
                             text = lyricsError ?: "",
                             color = Color.Red.copy(alpha = 0.8f),
                             fontSize = 10.sp,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -7840,115 +8686,195 @@ fun LyricsPanel(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (!isLyricsSynced) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier.fillMaxWidth()
+            when (val uiState = lyricsUiState) {
+                is LyricsUiState.Loading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp)
+                            .testTag("lyrics_loading_container"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(32.dp),
+                                color = artworkColor,
+                                strokeWidth = 2.5.dp
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = "Searching lyrics...",
+                                color = Color.White.copy(alpha = 0.8f),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+
+                is LyricsUiState.Idle -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "No synchronized lyrics available.",
-                            color = Color.White,
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            style = LocalTextStyle.current.copy(
-                                shadow = Shadow(
-                                    color = artworkColor.copy(alpha = 0.8f), // Dynamic dominant glow for static fallback
-                                    offset = Offset(0f, 0f),
-                                    blurRadius = 20f
-                                )
-                            ),
-                            modifier = Modifier.fillMaxWidth()
+                            text = "No song playing",
+                            color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center
                         )
-                        Spacer(modifier = Modifier.height(32.dp))
-                        if (song != null) {
-                            Button(
-                                onClick = { viewModel.generateLyrics(song) },
-                                enabled = !isGenerating,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF8A2EFF)
+                    }
+                }
+
+                is LyricsUiState.StaticAvailable -> {
+                    val staticLines = remember(uiState.lyricsText) {
+                        uiState.lyricsText.lines().filter { it.isNotBlank() }
+                    }
+                    LazyColumn(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("static_lyrics_list")
+                    ) {
+                        itemsIndexed(
+                            items = staticLines,
+                            key = { index, line -> "static_${index}_${line.hashCode()}" }
+                        ) { _, line ->
+                            Text(
+                                text = line,
+                                color = Color.White.copy(alpha = 0.92f),
+                                fontSize = 21.sp,
+                                lineHeight = 29.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+
+                is LyricsUiState.Empty, is LyricsUiState.Generating -> {
+                    val generatingActive = isGenerating || uiState is LyricsUiState.Generating
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp)
+                            .testTag("lyrics_empty_container"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (generatingActive) "Generating lyrics with AI..." else "No synchronized lyrics available.",
+                                color = Color.White,
+                                fontSize = 28.sp,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                style = LocalTextStyle.current.copy(
+                                    shadow = Shadow(
+                                        color = artworkColor.copy(alpha = 0.8f), // Dynamic dominant glow for static fallback
+                                        offset = Offset(0f, 0f),
+                                        blurRadius = 20f
+                                    )
                                 ),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth(0.7f)
-                                    .height(48.dp)
-                            ) {
-                                if (isGenerating) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        color = Color.White,
-                                        strokeWidth = 2.dp
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Searching with AI...", color = Color.White)
-                                } else {
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(32.dp))
+                            if (song != null) {
+                                Button(
+                                    onClick = { viewModel.generateLyrics(song) },
+                                    enabled = !generatingActive,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF8A2EFF)
+                                    ),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.7f)
+                                        .height(48.dp)
+                                        .testTag("generate_ai_lyrics_button")
+                                ) {
+                                    if (generatingActive) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            color = Color.White,
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Searching with AI...", color = Color.White)
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = Color(0xFF22D3EE)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Generate AI Lyrics", color = Color.White, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                OutlinedButton(
+                                    onClick = { showAssociateDialog = true },
+                                    enabled = !generatingActive,
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = Color.White
+                                    ),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.7f)
+                                        .height(48.dp)
+                                        .testTag("import_lyrics_file_button")
+                                ) {
                                     Icon(
-                                        imageVector = Icons.Default.AutoAwesome,
+                                        imageVector = Icons.Default.FileUpload,
                                         contentDescription = null,
-                                        tint = Color(0xFF22D3EE)
+                                        tint = Color.White.copy(alpha = 0.8f)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Generate AI Lyrics", color = Color.White, fontWeight = FontWeight.Bold)
+                                    Text("Import Lyrics File", color = Color.White)
                                 }
                             }
-                            
-                            Spacer(modifier = Modifier.height(12.dp))
-                            
-                            OutlinedButton(
-                                onClick = { showAssociateDialog = true },
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = Color.White
-                                ),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth(0.7f)
-                                    .height(48.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.FileUpload,
-                                    contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.8f)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Import Lyrics File", color = Color.White)
-                            }
                         }
                     }
                 }
-            } else {
+
+                is LyricsUiState.SyncedAvailable -> {
                 // Spotify/Apple Music Quality Premium Karaoke Synced Lyrics Engine with Smooth Centered Auto-Scroll
-                val offset by viewModel.lyricsOffsetMs.collectAsState()
-                val adjustedProgress = currentProgress + offset
-                
-                // Optimized O(log N) Binary Search for active lyrics index
-                val activeIndex = remember(lrcLines, adjustedProgress) {
-                    if (lrcLines.isEmpty()) 0
-                    else {
-                        var low = 0
-                        var high = lrcLines.size - 1
-                        var candidate = 0
-                        while (low <= high) {
-                            val mid = (low + high) ushr 1
-                            if (lrcLines[mid].timestampMs <= adjustedProgress) {
-                                candidate = mid
-                                low = mid + 1
-                            } else {
-                                high = mid - 1
-                            }
-                        }
-                        candidate
-                    }
-                }
+                val offset by viewModel.lyricsOffsetMs.collectAsStateWithLifecycle()
+                val trackDurationMs by viewModel.playbackManager.duration.collectAsStateWithLifecycle()
+                val synchronizedTimestampState = rememberSynchronizedLyricTimestampState(
+                    progressFlow = viewModel.playbackManager.currentProgress,
+                    isPlayingFlow = viewModel.playbackManager.isPlaying,
+                    playbackSpeedFlow = viewModel.playbackManager.playbackSpeed,
+                    offsetMs = offset
+                )
+                val activeIndex by remember(lrcLines, offset) {
+                    viewModel.playbackManager.currentProgress
+                        .map { progress -> findActiveLyricIndex(lrcLines, progress + offset) }
+                        .distinctUntilChanged()
+                }.collectAsStateWithLifecycle(
+                    initialValue = findActiveLyricIndex(
+                        lrcLines,
+                        viewModel.playbackManager.currentProgress.value + offset
+                    )
+                )
 
                 val listState = rememberLazyListState()
 
@@ -8058,14 +8984,18 @@ fun LyricsPanel(
 
                                     if (isActive) {
                                         val currentLineStartMs = line.timestampMs
-                                        val nextLineStartMs = lrcLines.getOrNull(index + 1)?.timestampMs ?: (currentLineStartMs + 4500L)
-                                        val lineDuration = (nextLineStartMs - currentLineStartMs).coerceAtLeast(100L)
-                                        val elapsed = (adjustedProgress - currentLineStartMs).coerceAtLeast(0L)
+                                        val nextLineStartMs = lrcLines.getOrNull(index + 1)?.timestampMs
+                                            ?: if (trackDurationMs > currentLineStartMs) {
+                                                currentLineStartMs + (trackDurationMs - currentLineStartMs).coerceIn(1800L, 6500L)
+                                            } else {
+                                                currentLineStartMs + 4500L
+                                            }
 
-                                        WordHighlightText(
+                                        SynchronizedLyricRevealText(
                                             text = line.text,
-                                            elapsedMs = elapsed,
-                                            durationMs = lineDuration,
+                                            lineStartMs = currentLineStartMs,
+                                            lineEndMs = nextLineStartMs.coerceAtLeast(currentLineStartMs + 100L),
+                                            timestampProvider = { synchronizedTimestampState.value },
                                             artworkColor = artworkColor
                                         )
                                     } else {
@@ -8084,7 +9014,9 @@ fun LyricsPanel(
                         }
                     }
                 }
+                }
             }
+        }
         }
     }
 }
@@ -8098,62 +9030,12 @@ fun WordHighlightText(
     durationMs: Long,
     artworkColor: Color
 ) {
-    val words = remember(text) { text.split("\\s+".toRegex()).filter { it.isNotBlank() } }
-    if (words.isEmpty()) {
-        Text(
-            text = text,
-            color = Color.White,
-            fontSize = 24.sp,
-            lineHeight = 30.sp,
-            fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center
-        )
-        return
-    }
-
-    val progressFraction = (elapsedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    val activeWordIndex = (progressFraction * words.size).toInt().coerceIn(0, words.size)
-
-    val annotatedString = remember(words, activeWordIndex, artworkColor) {
-        androidx.compose.ui.text.buildAnnotatedString {
-            words.forEachIndexed { index, word ->
-                val isHighlighted = index < activeWordIndex
-                val isCurrent = index == activeWordIndex
-                
-                val color = if (isHighlighted) {
-                    artworkColor
-                } else if (isCurrent) {
-                    Color.White
-                } else {
-                    Color.White.copy(alpha = 0.60f)
-                }
-                
-                val fontWeight = if (isHighlighted || isCurrent) FontWeight.Bold else FontWeight.SemiBold
-                
-                pushStyle(androidx.compose.ui.text.SpanStyle(color = color, fontWeight = fontWeight))
-                append(word)
-                pop()
-                if (index < words.size - 1) {
-                    append(" ")
-                }
-            }
-        }
-    }
-
-    Text(
-        text = annotatedString,
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
-        fontWeight = FontWeight.Bold,
-        textAlign = TextAlign.Center,
-        style = androidx.compose.ui.text.TextStyle(
-            shadow = Shadow(
-                color = artworkColor.copy(alpha = 0.35f),
-                offset = Offset(0f, 0f),
-                blurRadius = 12f
-            )
-        ),
-        modifier = Modifier.fillMaxWidth()
+    SynchronizedLyricRevealText(
+        text = text,
+        lineStartMs = 0L,
+        lineEndMs = durationMs.coerceAtLeast(100L),
+        timestampProvider = { elapsedMs.coerceAtLeast(0L) },
+        artworkColor = artworkColor
     )
 }
 
@@ -8163,14 +9045,14 @@ fun AudioFxDialog(
     viewModel: MusicViewModel,
     onDismiss: () -> Unit
 ) {
-    val eqEnabled by viewModel.playbackManager.isEqualizerEnabled.collectAsState()
-    val bassStrength by viewModel.playbackManager.bassBoostStrength.collectAsState()
-    val virtualStrength by viewModel.playbackManager.virtualizerStrength.collectAsState()
-    val loudnessGain by viewModel.playbackManager.loudnessGain.collectAsState()
-    val reverbPreset by viewModel.playbackManager.reverbPreset.collectAsState()
+    val eqEnabled by viewModel.playbackManager.isEqualizerEnabled.collectAsStateWithLifecycle()
+    val bassStrength by viewModel.playbackManager.bassBoostStrength.collectAsStateWithLifecycle()
+    val virtualStrength by viewModel.playbackManager.virtualizerStrength.collectAsStateWithLifecycle()
+    val loudnessGain by viewModel.playbackManager.loudnessGain.collectAsStateWithLifecycle()
+    val reverbPreset by viewModel.playbackManager.reverbPreset.collectAsStateWithLifecycle()
 
-    val playbackSpeed by viewModel.playbackManager.playbackSpeed.collectAsState()
-    val playbackPitch by viewModel.playbackManager.playbackPitch.collectAsState()
+    val playbackSpeed by viewModel.playbackManager.playbackSpeed.collectAsStateWithLifecycle()
+    val playbackPitch by viewModel.playbackManager.playbackPitch.collectAsStateWithLifecycle()
 
     val view = androidx.compose.ui.platform.LocalView.current
 
@@ -8385,8 +9267,8 @@ fun SleepTimerDialog(
     viewModel: MusicViewModel,
     onDismiss: () -> Unit
 ) {
-    val remainingMs by viewModel.playbackManager.sleepTimeRemaining.collectAsState()
-    val stopOnCurrentSongEnd by viewModel.playbackManager.stopOnCurrentSongEnd.collectAsState()
+    val remainingMs by viewModel.playbackManager.sleepTimeRemaining.collectAsStateWithLifecycle()
+    val stopOnCurrentSongEnd by viewModel.playbackManager.stopOnCurrentSongEnd.collectAsStateWithLifecycle()
     val isTimerActive = remainingMs > 0 || stopOnCurrentSongEnd
     
     var customMinutesStr by remember { mutableStateOf("") }
@@ -8579,8 +9461,8 @@ fun SongMoreActionsSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val favorites by viewModel.favorites.collectAsState()
-    val playlists by viewModel.playlists.collectAsState()
+    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val isFav = favorites.any { it.songPath == song.path }
     var showPlaylistDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -8621,7 +9503,7 @@ fun SongMoreActionsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp)
-                .liquidGlass(cornerRadius = 28.dp, alpha = 0.14f)
+                .liquidGlass(cornerRadius = 28.dp, alpha = 0.20f, refractBackdrop = false)
                 .padding(20.dp)
         ) {
             // Header: Cover + Title + Artist
@@ -8701,9 +9583,13 @@ fun SongMoreActionsSheet(
             )
 
             if (song.isOnline) {
-                val downloadStates by viewModel.downloadStates.collectAsState()
-                val downloadState = viewModel.getDownloadState(song)
-                val isDownloaded = downloadState is DownloadState.Downloaded || viewModel.isSongDownloaded(song)
+                val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+                val downloadState = remember(downloadStates, song.id, song.path) {
+                    viewModel.getDownloadState(song)
+                }
+                val isDownloaded = remember(downloadState, song.id, song.path) {
+                    downloadState is DownloadState.Downloaded || viewModel.isSongDownloaded(song)
+                }
 
                 when {
                     isDownloaded -> {
@@ -8895,8 +9781,8 @@ fun NowPlayingMoreActionsSheet(
     onShowSongInfo: () -> Unit
 ) {
     val context = LocalContext.current
-    val favorites by viewModel.favorites.collectAsState()
-    val playlists by viewModel.playlists.collectAsState()
+    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val isFav = favorites.any { it.songPath == song.path }
     var showPlaylistDialog by remember { mutableStateOf(false) }
 
@@ -8924,7 +9810,7 @@ fun NowPlayingMoreActionsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp)
-                .liquidGlass(cornerRadius = 28.dp, alpha = 0.14f)
+                .liquidGlass(cornerRadius = 28.dp, alpha = 0.20f, refractBackdrop = false)
                 .padding(20.dp)
         ) {
             // Header: Cover + Title + Artist
@@ -9062,7 +9948,7 @@ fun NowPlayingMoreActionsSheet(
                 // Share Song
                 ActionRowItem(
                     icon = Icons.Default.Share,
-                    text = "Share Song File",
+                    text = "Share Song",
                     onClick = {
                         onDismiss()
                         shareTrack(context, song)
@@ -9079,16 +9965,22 @@ fun NowPlayingMoreActionsSheet(
                     }
                 )
 
-                // Find Lyrics / Download Lyrics (Gemini Integration)
-                ActionRowItem(
-                    icon = Icons.Default.Lyrics,
-                    text = "Find & Download Lyrics (AI)",
-                    onClick = {
-                        viewModel.generateLyrics(song)
-                        Toast.makeText(context, "AI is searching lyrics online...", Toast.LENGTH_SHORT).show()
-                        onDismiss()
-                    }
-                )
+                // Find Lyrics / Download Lyrics (Gemini Integration) - shown only when no lyrics exist
+                val sheetLyricsState by viewModel.lyricsUiState.collectAsStateWithLifecycle()
+                val sheetHasExistingLyrics = sheetLyricsState is LyricsUiState.SyncedAvailable ||
+                    sheetLyricsState is LyricsUiState.StaticAvailable ||
+                    sheetLyricsState is LyricsUiState.Loading
+                if (!sheetHasExistingLyrics) {
+                    ActionRowItem(
+                        icon = Icons.Default.Lyrics,
+                        text = "Find & Download Lyrics (AI)",
+                        onClick = {
+                            viewModel.generateLyrics(song)
+                            Toast.makeText(context, "AI is searching lyrics online...", Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        }
+                    )
+                }
 
                 // Clear Lyrics Cache
                 ActionRowItem(
@@ -9103,13 +9995,15 @@ fun NowPlayingMoreActionsSheet(
                 )
 
                 // Import Lyrics
-                ActionRowItem(
-                    icon = Icons.Default.FileUpload,
-                    text = "Import Lyrics (.txt/.lrc)",
-                    onClick = {
-                        filePickerLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*"))
-                    }
-                )
+                if (!sheetHasExistingLyrics) {
+                    ActionRowItem(
+                        icon = Icons.Default.FileUpload,
+                        text = "Import Lyrics (.txt/.lrc)",
+                        onClick = {
+                            filePickerLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*"))
+                        }
+                    )
+                }
 
                 // Remove from Library
                 ActionRowItem(
@@ -9553,94 +10447,7 @@ fun DeleteSongConfirmationDialog(
 
 // --- Share Track Implementation ---
 fun shareTrack(context: Context, song: Song) {
-    try {
-        val shareText = buildString {
-            append("🎵 ")
-            append(song.title)
-            if (song.artist.isNotBlank() && song.artist != "<unknown>") {
-                append(" — ")
-                append(song.artist)
-            }
-            if (song.album.isNotBlank() && song.album != "<unknown>" && song.album != song.title) {
-                append("\nAlbum: ")
-                append(song.album)
-            }
-        }
-
-        var audioUri: Uri? = null
-        var mimeType = "audio/*"
-
-        if (song.path.isNotBlank()) {
-            if (song.path.startsWith("content://")) {
-                val parsed = Uri.parse(song.path)
-                audioUri = parsed
-                val resolvedMime = context.contentResolver.getType(parsed)
-                if (!resolvedMime.isNullOrBlank()) {
-                    mimeType = resolvedMime
-                }
-            } else {
-                val file = File(song.path)
-                if (file.exists() && file.isFile) {
-                    val ext = file.extension.lowercase()
-                    if (ext.isNotBlank()) {
-                        val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-                        if (!mapped.isNullOrBlank()) {
-                            mimeType = mapped
-                        }
-                    }
-                    try {
-                        audioUri = FileProvider.getUriForFile(
-                            context,
-                            "${context.packageName}.fileprovider",
-                            file
-                        )
-                    } catch (e: Exception) {
-                        Log.w("ShareTrack", "FileProvider uri resolution failed: ${e.message}")
-                    }
-                }
-            }
-        }
-
-        val shareIntent = if (audioUri != null) {
-            Intent(Intent.ACTION_SEND).apply {
-                type = mimeType
-                putExtra(Intent.EXTRA_STREAM, audioUri)
-                putExtra(Intent.EXTRA_TEXT, shareText)
-                putExtra(Intent.EXTRA_SUBJECT, "${song.title} - ${song.artist}")
-                putExtra(Intent.EXTRA_TITLE, song.title)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                clipData = ClipData.newRawUri(song.title, audioUri)
-            }
-        } else {
-            // Fallback to text info if file is unavailable
-            Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, shareText)
-                putExtra(Intent.EXTRA_SUBJECT, "${song.title} - ${song.artist}")
-                putExtra(Intent.EXTRA_TITLE, song.title)
-            }
-        }
-
-        val chooser = Intent.createChooser(shareIntent, "Share Track").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(chooser)
-    } catch (e: Exception) {
-        Log.e("ShareTrack", "Failed to launch native share sheet", e)
-        try {
-            val textIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, "${song.title} - ${song.artist}")
-                putExtra(Intent.EXTRA_SUBJECT, song.title)
-            }
-            context.startActivity(Intent.createChooser(textIntent, "Share Track").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
-        } catch (inner: Exception) {
-            Toast.makeText(context, "Could not open share sheet: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
+    com.example.util.SongShareUtil.shareTrack(context, song)
 }
 
 // --- Set As Ringtone Implementation ---
@@ -9695,7 +10502,7 @@ fun setAsRingtone(context: Context, song: Song) {
 
 @Composable
 fun HiddenSongsScreen(viewModel: MusicViewModel, bottomPadding: Dp = 110.dp) {
-    val hiddenSongs by viewModel.hiddenSongs.collectAsState()
+    val hiddenSongs by viewModel.hiddenSongs.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -9710,7 +10517,7 @@ fun HiddenSongsScreen(viewModel: MusicViewModel, bottomPadding: Dp = 110.dp) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
-                onClick = { viewModel.setScreen("settings") },
+                onClick = { viewModel.navigateBack() },
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
@@ -9767,60 +10574,12 @@ fun HiddenSongsScreen(viewModel: MusicViewModel, bottomPadding: Dp = 110.dp) {
             ) {
                 items(hiddenSongs, key = { if (it.id.isNotBlank()) it.id else it.path }) { song ->
                     val songId = if (song.id.isNotBlank()) song.id else song.path
-                    var hasEnteredViewport by remember(songId) { mutableStateOf(false) }
-
-                    val animAlpha = remember(songId) { Animatable(0f) }
-                    val animTranslationY = remember(songId) { Animatable(14f) }
-                    val animScale = remember(songId) { Animatable(0.985f) }
-
-                    DisposableEffect(songId) {
-                        onDispose {
-                            hasEnteredViewport = false
-                        }
-                    }
-
-                    LaunchedEffect(songId, hasEnteredViewport) {
-                        if (!hasEnteredViewport) return@LaunchedEffect
-
-                        animAlpha.snapTo(0f)
-                        animTranslationY.snapTo(14f)
-                        animScale.snapTo(0.985f)
-
-                        launch {
-                            animAlpha.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
-                            )
-                        }
-                        launch {
-                            animTranslationY.animateTo(
-                                targetValue = 0f,
-                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                            )
-                        }
-                        launch {
-                            animScale.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-                            )
-                        }
-                    }
 
                     Row(
                         modifier = Modifier
-                            .onPlaced {
-                                if (!hasEnteredViewport) {
-                                    hasEnteredViewport = true
-                                }
-                            }
                             .fillMaxWidth()
-                            .graphicsLayer {
-                                alpha = animAlpha.value
-                                translationY = animTranslationY.value
-                                scaleX = animScale.value
-                                scaleY = animScale.value
-                            }
-                            .liquidGlass(cornerRadius = 16.dp, alpha = 0.08f)
+                            .staggeredEntranceEffect(offsetY = 14.dp, key = "hid:$songId")
+                            .liquidGlass(cornerRadius = 16.dp, alpha = 0.08f, refractBackdrop = false)
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -9887,4 +10646,136 @@ fun HiddenSongsScreen(viewModel: MusicViewModel, bottomPadding: Dp = 110.dp) {
         }
     }
 }
+
+@Composable
+private fun LiquidAmbientBackdrop(
+    isVisible: Boolean,
+    artworkColor: Color,
+    artworkColorSecondary: Color,
+    artworkColorTertiary: Color
+) {
+    if (!isVisible) return
+
+    val ambientTransitionSpec = remember {
+        tween<Color>(
+            durationMillis = 2400,
+            easing = FastOutSlowInEasing
+        )
+    }
+
+    val colorPrimaryState = animateColorAsState(
+        targetValue = artworkColor,
+        animationSpec = ambientTransitionSpec,
+        label = "animated_color_primary"
+    )
+    val colorSecondaryState = animateColorAsState(
+        targetValue = artworkColorSecondary,
+        animationSpec = ambientTransitionSpec,
+        label = "animated_color_secondary"
+    )
+    val colorTertiaryState = animateColorAsState(
+        targetValue = artworkColorTertiary,
+        animationSpec = ambientTransitionSpec,
+        label = "animated_color_tertiary"
+    )
+
+    val infiniteTransition = rememberInfiniteTransition(label = "liquid_bg")
+
+    val blob1X = infiniteTransition.animateFloat(
+        initialValue = 0.1f,
+        targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(12000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "blob1_x"
+    )
+    val blob1Y = infiniteTransition.animateFloat(
+        initialValue = 0.15f,
+        targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(14000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "blob1_y"
+    )
+
+    val blob2X = infiniteTransition.animateFloat(
+        initialValue = 0.9f,
+        targetValue = 0.65f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(16000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "blob2_x"
+    )
+    val blob2Y = infiniteTransition.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 0.6f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(13000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "blob2_y"
+    )
+
+    val blob3X = infiniteTransition.animateFloat(
+        initialValue = 0.4f,
+        targetValue = 0.65f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(18000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "blob3_x"
+    )
+    val blob3Y = infiniteTransition.animateFloat(
+        initialValue = 0.6f,
+        targetValue = 0.3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(15000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "blob3_y"
+    )
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .dynamicBlur(32f)
+    ) {
+        drawCircle(
+            color = colorPrimaryState.value.copy(alpha = 0.16f),
+            radius = size.width * 0.70f,
+            center = Offset(size.width * blob1X.value, size.height * blob1Y.value)
+        )
+        drawCircle(
+            color = colorSecondaryState.value.copy(alpha = 0.14f),
+            radius = size.width * 0.65f,
+            center = Offset(size.width * blob2X.value, size.height * blob2Y.value)
+        )
+        drawCircle(
+            color = colorTertiaryState.value.copy(alpha = 0.12f),
+            radius = size.width * 0.60f,
+            center = Offset(size.width * blob3X.value, size.height * blob3Y.value)
+        )
+    }
+}
+
+private fun findActiveLyricIndex(lrcLines: List<LrcLine>, adjustedProgress: Long): Int {
+    if (lrcLines.isEmpty()) return 0
+    var low = 0
+    var high = lrcLines.size - 1
+    var candidate = 0
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        if (lrcLines[mid].timestampMs <= adjustedProgress) {
+            candidate = mid
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return candidate
+}
+
 

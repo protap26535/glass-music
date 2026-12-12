@@ -13,7 +13,11 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.SupabaseConfig
 import com.google.firebase.messaging.FirebaseMessaging
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -25,6 +29,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class PushNotificationRecord(
     val id: String = UUID.randomUUID().toString(),
@@ -316,19 +321,9 @@ object AdminNotificationManager {
         songId: String? = null,
         playlistId: String? = null
     ) {
+        com.example.util.AppNotificationChannels.initChannels(context)
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channelId = "remix_glass_music_updates"
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                channelId,
-                "Remix Glass Music Updates",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Updates about new song drops, trending playlists, and music announcements"
-            }
-            notificationManager.createNotificationChannel(channel)
-        }
+        val channelId = com.example.util.AppNotificationChannels.GENERAL_CHANNEL_ID
 
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -348,7 +343,8 @@ object AdminNotificationManager {
         )
 
         val notification = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(com.example.util.AppNotificationChannels.NOTIFICATION_ICON_RES)
+            .setColor(androidx.core.content.ContextCompat.getColor(context, com.example.R.color.purple_500))
             .setContentTitle(title)
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
@@ -383,45 +379,193 @@ object AdminNotificationManager {
         }
     }
 
+    private const val TAG_FCM = "GlassMusicFCM"
+    private const val TAG_TOPIC = "GlassMusicTopic"
+    private const val TOPIC_PREFS_NAME = "fcm_topic_subscriptions"
+    private const val KEY_SUBSCRIBED_TOKEN = "all_users_subscribed_token"
+    private const val KEY_SUBSCRIBED_ALL_USERS = "all_users_subscribed"
+    private const val KEY_LAST_ERROR = "all_users_last_error"
+    private const val KEY_LAST_SYNC_AT = "all_users_last_sync_at"
+    private const val MAX_TOPIC_ATTEMPTS = 3
+
+    private val topicScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val topicSyncInFlight = AtomicBoolean(false)
+
+    private fun maskToken(token: String?): String {
+        val clean = token?.trim().orEmpty()
+        if (clean.isEmpty()) return "<empty>"
+        val prefix = clean.take(8)
+        return "$prefix... (len=${clean.length})"
+    }
+
+    fun isSubscribedToAllUsers(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(TOPIC_PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SUBSCRIBED_ALL_USERS, false) &&
+            !prefs.getString(KEY_SUBSCRIBED_TOKEN, null).isNullOrBlank()
+    }
+
     /**
-     * Subscribes device to the public all_users FCM topic safely.
-     * Verifies Google Play Services and successful FCM token generation first
-     * to avoid triggering internal unretryable topic sync errors on emulators/offline devices.
+     * Re-subscribes to the all_users topic whenever FCM rotates or issues a new registration token
+     * (e.g. app reinstall, token refresh, or first initialization).
      */
-    fun subscribeToUpdatesTopic(context: Context? = null) {
+    fun resubscribeOnTokenRefresh(context: Context, newToken: String) {
+        if (newToken.isBlank()) {
+            Log.w(TAG_FCM, "onNewToken received blank token; skipping all_users resubscription")
+            return
+        }
+        val appContext = context.applicationContext
+        Log.i(TAG_FCM, "Token refresh registered: token=${maskToken(newToken)}")
+        Log.i(TAG_TOPIC, "Token rotated; invalidating cached subscription and re-subscribing to '${NewMusicNotificationHelper.TOPIC_ALL_USERS}'")
+
         try {
-            if (context != null) {
+            val prefs = appContext.getSharedPreferences(TOPIC_PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit()
+                .remove(KEY_SUBSCRIBED_TOKEN)
+                .putBoolean(KEY_SUBSCRIBED_ALL_USERS, false)
+                .apply()
+
+            performTopicSubscriptionWithRetry(
+                context = appContext,
+                token = newToken,
+                attempt = 1,
+                reason = "token_refresh"
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG_TOPIC, "FCM token refresh topic subscription error: ${t.message}", t)
+        }
+    }
+
+    /**
+     * Subscribes device to the public all_users FCM topic safely with bounded retries.
+     * Persists the subscribed token so reinstalled apps or rotated tokens automatically re-subscribe,
+     * while avoiding redundant topic sync network calls when already subscribed with the current token.
+     */
+    fun subscribeToUpdatesTopic(context: Context? = null, force: Boolean = false) {
+        val appContext = context?.applicationContext
+        try {
+            if (appContext != null) {
                 val gmsStatus = try {
-                    com.google.android.gms.common.GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context)
-                } catch (e: Throwable) {
+                    com.google.android.gms.common.GoogleApiAvailability.getInstance()
+                        .isGooglePlayServicesAvailable(appContext)
+                } catch (_: Throwable) {
                     -1
                 }
                 if (gmsStatus != com.google.android.gms.common.ConnectionResult.SUCCESS) {
-                    Log.i(TAG, "Google Play Services unavailable or not connected ($gmsStatus). Skipping FCM topic sync.")
-                    cleanupInvalidTopicQueueIfUnsupported(context)
+                    Log.w(TAG_FCM, "Google Play Services unavailable (status=$gmsStatus); cannot retrieve FCM token or subscribe to '${NewMusicNotificationHelper.TOPIC_ALL_USERS}'")
+                    cleanupInvalidTopicQueueIfUnsupported(appContext)
                     return
                 }
             }
 
-            // Only attempt topic subscription after verifying token availability
+            if (!force && !topicSyncInFlight.compareAndSet(false, true)) {
+                Log.d(TAG_TOPIC, "Topic sync already in progress for '${NewMusicNotificationHelper.TOPIC_ALL_USERS}'; coalescing request")
+                return
+            }
+
+            try {
+                FirebaseMessaging.getInstance().isAutoInitEnabled = true
+            } catch (_: Throwable) {}
+
+            Log.d(TAG_FCM, "Requesting FCM registration token...")
             FirebaseMessaging.getInstance().token
                 .addOnSuccessListener { token ->
-                    if (!token.isNullOrBlank()) {
-                        FirebaseMessaging.getInstance().subscribeToTopic("all_users")
-                            .addOnSuccessListener {
-                                Log.i(TAG, "Subscribed to FCM topic: all_users")
-                            }
-                            .addOnFailureListener { e ->
-                                Log.w(TAG, "FCM topic subscription postponed: ${e.message}")
-                            }
+                    if (token.isNullOrBlank()) {
+                        topicSyncInFlight.set(false)
+                        Log.w(TAG_FCM, "FCM token retrieval succeeded with blank token")
+                        return@addOnSuccessListener
                     }
+
+                    Log.i(TAG_FCM, "FCM token acquired successfully: token=${maskToken(token)}")
+                    val prefs = appContext?.getSharedPreferences(TOPIC_PREFS_NAME, Context.MODE_PRIVATE)
+                    val alreadySubscribed = prefs != null &&
+                        !force &&
+                        prefs.getBoolean(KEY_SUBSCRIBED_ALL_USERS, false) &&
+                        prefs.getString(KEY_SUBSCRIBED_TOKEN, null) == token
+
+                    if (alreadySubscribed) {
+                        topicSyncInFlight.set(false)
+                        Log.d(TAG_TOPIC, "Already subscribed to '${NewMusicNotificationHelper.TOPIC_ALL_USERS}' for current token=${maskToken(token)}")
+                        return@addOnSuccessListener
+                    }
+
+                    performTopicSubscriptionWithRetry(
+                        context = appContext,
+                        token = token,
+                        attempt = 1,
+                        reason = if (force) "forced_sync" else "startup_sync"
+                    )
                 }
                 .addOnFailureListener { e ->
-                    Log.i(TAG, "FCM token registration not available on current environment (${e.message}). Skipping topic subscription.")
-                    context?.let { cleanupInvalidTopicQueueIfUnsupported(it) }
+                    topicSyncInFlight.set(false)
+                    Log.w(TAG_FCM, "FCM token retrieval failed: ${e.message}", e)
+                    appContext?.let {
+                        it.getSharedPreferences(TOPIC_PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(KEY_LAST_ERROR, "token_fetch_failed: ${e.message}")
+                            .apply()
+                        cleanupInvalidTopicQueueIfUnsupported(it)
+                    }
                 }
         } catch (t: Throwable) {
-            Log.w(TAG, "FCM topic subscription error: ${t.message}")
+            topicSyncInFlight.set(false)
+            Log.e(TAG_TOPIC, "FCM topic subscription error: ${t.message}", t)
+        }
+    }
+
+    private fun performTopicSubscriptionWithRetry(
+        context: Context?,
+        token: String,
+        attempt: Int,
+        reason: String
+    ) {
+        val topic = NewMusicNotificationHelper.TOPIC_ALL_USERS
+        Log.i(TAG_TOPIC, "Subscribing to topic '$topic' (attempt=$attempt/$MAX_TOPIC_ATTEMPTS, reason=$reason, token=${maskToken(token)})")
+
+        try {
+            FirebaseMessaging.getInstance().subscribeToTopic(topic)
+                .addOnSuccessListener {
+                    topicSyncInFlight.set(false)
+                    context?.getSharedPreferences(TOPIC_PREFS_NAME, Context.MODE_PRIVATE)
+                        ?.edit()
+                        ?.putString(KEY_SUBSCRIBED_TOKEN, token)
+                        ?.putBoolean(KEY_SUBSCRIBED_ALL_USERS, true)
+                        ?.putLong(KEY_LAST_SYNC_AT, System.currentTimeMillis())
+                        ?.remove(KEY_LAST_ERROR)
+                        ?.apply()
+                    Log.i(TAG_TOPIC, "Subscribed successfully to FCM topic '$topic' (attempt=$attempt, token=${maskToken(token)})")
+                }
+                .addOnFailureListener { e ->
+                    val errMsg = e.message ?: e::class.java.simpleName
+                    Log.w(TAG_TOPIC, "Failed subscribing to topic '$topic' (attempt=$attempt/$MAX_TOPIC_ATTEMPTS): $errMsg", e)
+                    context?.getSharedPreferences(TOPIC_PREFS_NAME, Context.MODE_PRIVATE)
+                        ?.edit()
+                        ?.putString(KEY_LAST_ERROR, "attempt_$attempt: $errMsg")
+                        ?.apply()
+
+                    if (attempt < MAX_TOPIC_ATTEMPTS) {
+                        val backoffMs = when (attempt) {
+                            1 -> 2_000L
+                            2 -> 6_000L
+                            else -> 15_000L
+                        }
+                        Log.i(TAG_TOPIC, "Scheduling topic '$topic' subscription retry ${attempt + 1}/$MAX_TOPIC_ATTEMPTS in ${backoffMs}ms")
+                        topicScope.launch {
+                            delay(backoffMs)
+                            performTopicSubscriptionWithRetry(
+                                context = context,
+                                token = token,
+                                attempt = attempt + 1,
+                                reason = "${reason}_retry"
+                            )
+                        }
+                    } else {
+                        topicSyncInFlight.set(false)
+                        Log.e(TAG_TOPIC, "Exhausted $MAX_TOPIC_ATTEMPTS topic subscription attempts for '$topic': $errMsg")
+                    }
+                }
+        } catch (t: Throwable) {
+            topicSyncInFlight.set(false)
+            Log.e(TAG_TOPIC, "Unexpected exception subscribing to '$topic' (attempt=$attempt): ${t.message}", t)
         }
     }
 }

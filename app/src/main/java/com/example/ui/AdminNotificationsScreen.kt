@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.Song
 import com.example.firebase.AdminNotificationManager
 import com.example.firebase.FirebaseManager
@@ -51,8 +52,8 @@ fun AdminNotificationScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val onlineSongs: List<Song> by viewModel.onlineFeaturedSongs.collectAsState()
-    val currentUser by FirebaseManager.currentUser.collectAsState()
+    val onlineSongs: List<Song> by viewModel.onlineFeaturedSongs.collectAsStateWithLifecycle()
+    val currentUser by FirebaseManager.currentUser.collectAsStateWithLifecycle()
 
     // Form inputs
     var notificationTitle by remember { mutableStateOf("") }

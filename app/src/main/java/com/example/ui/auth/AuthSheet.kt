@@ -33,6 +33,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import com.example.ui.GlassLevel
+import com.example.ui.liquidGlass
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
@@ -43,9 +45,7 @@ import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.firebase.FirebaseManager
-import com.example.ui.GlassLevel
 import com.example.ui.MusicViewModel
-import com.example.ui.liquidGlass
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
@@ -162,7 +162,7 @@ fun AuthSheet(
             FirebaseManager.clearAuthError()
             onDismiss()
         },
-        containerColor = Color(0xFF0F172A).copy(alpha = 0.96f),
+        containerColor = Color.Transparent,
         contentColor = Color.White,
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = Color.White.copy(alpha = 0.4f))
@@ -172,8 +172,9 @@ fun AuthSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .liquidGlass(cornerRadius = 28.dp, alpha = 0.20f, level = GlassLevel.FLOATING, refractBackdrop = false)
                 .padding(horizontal = 24.dp)
-                .padding(bottom = 36.dp),
+                .padding(top = 12.dp, bottom = 36.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Header
@@ -391,19 +392,23 @@ fun AuthSheet(
                     focusManager.clearFocus()
                     isLoading = true
                     if (isSignUp) {
-                        viewModel.signUp(email, password, displayName) { success, _ ->
+                        viewModel.signUp(email, password, displayName) { success, errMsg ->
                             isLoading = false
                             if (success) {
                                 Toast.makeText(context, "Account created successfully!", Toast.LENGTH_SHORT).show()
                                 onDismiss()
+                            } else if (!errMsg.isNullOrBlank()) {
+                                Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                             }
                         }
                     } else {
-                        viewModel.signIn(email, password) { success, _ ->
+                        viewModel.signIn(email, password) { success, errMsg ->
                             isLoading = false
                             if (success) {
                                 Toast.makeText(context, "Signed in successfully!", Toast.LENGTH_SHORT).show()
                                 onDismiss()
+                            } else if (!errMsg.isNullOrBlank()) {
+                                Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                             }
                         }
                     }

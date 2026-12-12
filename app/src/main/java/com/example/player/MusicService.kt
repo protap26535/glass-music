@@ -102,36 +102,66 @@ class MusicService : Service() {
         }
     }
 
+    private var cachedArtworkSongKey: String? = null
+    private var cachedArtworkBitmap: Bitmap? = null
+    private var lastMetadataKey: String? = null
+    private var lastMetadataDuration: Long = -1L
+    private var lastNotifiedForegroundKey: String? = null
+
     private fun updateNotification() {
         val song = playbackManager.currentSong.value
         val isPlaying = playbackManager.isPlaying.value
 
         if (song == null) {
+            cachedArtworkSongKey = null
+            cachedArtworkBitmap = null
+            lastMetadataKey = null
+            lastMetadataDuration = -1L
+            lastNotifiedForegroundKey = null
             stopForeground(true)
             mediaSession?.isActive = false
+            return
+        }
+
+        val songArtworkKey = "${song.path}|${song.artworkUri.orEmpty()}"
+        val durationMs = playbackManager.duration.value
+        val metadataKey = "${song.path}|${song.title}|${song.artist}|${song.album}"
+        val foregroundKey = "$metadataKey|$isPlaying|$durationMs"
+        if (lastNotifiedForegroundKey == foregroundKey) {
             return
         }
 
         // Cancel pending/previous notification update job to ensure strict thread-safety
         updateJob?.cancel()
         updateJob = serviceScope.launch {
-            // Priority-based artwork loading
-            val artworkBitmap = withContext(Dispatchers.IO) {
-                getSongArtworkBitmap(applicationContext, song)
+            // Reuse cached notification bitmap when toggling Play/Pause on the same song
+            val artworkBitmap = if (cachedArtworkSongKey == songArtworkKey && cachedArtworkBitmap != null) {
+                cachedArtworkBitmap
+            } else {
+                withContext(Dispatchers.IO) {
+                    getSongArtworkBitmap(applicationContext, song)
+                }?.also { bmp ->
+                    cachedArtworkSongKey = songArtworkKey
+                    cachedArtworkBitmap = bmp
+                }
             }
 
-            // Sync with MediaSession Metadata for lock screen/system players
-            val metadataBuilder = MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, song.title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, song.artist)
-                .putString(MediaMetadata.METADATA_KEY_ALBUM, song.album)
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, playbackManager.duration.value)
-            
-            if (artworkBitmap != null) {
-                metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artworkBitmap)
-                metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artworkBitmap)
+            // Only update MediaSession Metadata when track identity or duration changed
+            if (lastMetadataKey != metadataKey || lastMetadataDuration != durationMs) {
+                val metadataBuilder = MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, song.title)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, song.artist)
+                    .putString(MediaMetadata.METADATA_KEY_ALBUM, song.album)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
+
+                if (artworkBitmap != null) {
+                    metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artworkBitmap)
+                    metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artworkBitmap)
+                }
+                mediaSession?.setMetadata(metadataBuilder.build())
+                lastMetadataKey = metadataKey
+                lastMetadataDuration = durationMs
             }
-            mediaSession?.setMetadata(metadataBuilder.build())
 
             // Sync with MediaSession PlaybackState
             val stateBuilder = PlaybackState.Builder()
@@ -176,10 +206,12 @@ class MusicService : Service() {
             val nextPending = PendingIntent.getService(applicationContext, 3, nextIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
             val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+            val notificationSmallIcon = com.example.util.AppNotificationChannels.NOTIFICATION_ICON_RES
 
             val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(applicationContext, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.ic_media_play)
+                    .setSmallIcon(notificationSmallIcon)
+                    .setColor(applicationContext.getColor(com.example.R.color.purple_500))
                     .setContentTitle(song.title)
                     .setContentText(song.artist)
                     .setSubText(song.album)
@@ -220,7 +252,8 @@ class MusicService : Service() {
                     .build()
             } else {
                 NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.ic_media_play)
+                    .setSmallIcon(notificationSmallIcon)
+                    .setColor(androidx.core.content.ContextCompat.getColor(applicationContext, com.example.R.color.purple_500))
                     .setContentTitle(song.title)
                     .setContentText(song.artist)
                     .setSubText(song.album)
@@ -247,32 +280,50 @@ class MusicService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            lastNotifiedForegroundKey = foregroundKey
         }
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Playback Controls",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Notification bar playback controls for Liquid Glass Music Player"
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            }
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
-        }
+        com.example.util.AppNotificationChannels.initChannels(applicationContext)
     }
 
     override fun onBind(intent: Intent?): IBinder {
         return binder
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        runCatching { playbackManager.onAnalyticsSessionFlush?.invoke() }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        runCatching { playbackManager.onAnalyticsSessionFlush?.invoke() }
         serviceJob.cancel()
         mediaSession?.release()
         super.onDestroy()
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int = 384): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var inSampleSize = 1
+            if (bounds.outWidth > maxDim || bounds.outHeight > maxDim) {
+                val halfW = bounds.outWidth / 2
+                val halfH = bounds.outHeight / 2
+                while ((halfW / inSampleSize) >= maxDim && (halfH / inSampleSize) >= maxDim) {
+                    inSampleSize *= 2
+                }
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                this.inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     // --- Helper Methods for Prioritized Artwork & Fallback Generation ---
@@ -280,27 +331,23 @@ class MusicService : Service() {
         // ① Check disk artwork cache with LRU touch
         val cachedBytes = com.example.cache.CacheManager.getCachedArtwork(context, song.path)
         if (cachedBytes != null && cachedBytes.isNotEmpty()) {
-            val bitmap = BitmapFactory.decodeByteArray(cachedBytes, 0, cachedBytes.size)
-            if (bitmap != null) return bitmap
+            decodeSampledBitmap(cachedBytes)?.let { return it }
         }
 
-        // ② Check online song artwork
+        // ② Check online song artwork using shared OkHttpClient pool
         if (song.isOnline && !song.artworkUri.isNullOrBlank() && (song.artworkUri.startsWith("http://") || song.artworkUri.startsWith("https://"))) {
             try {
-                val url = java.net.URL(song.artworkUri)
-                val conn = url.openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 3000
-                conn.readTimeout = 3000
-                conn.doInput = true
-                conn.connect()
-                val inputStream = conn.inputStream
-                val bytes = inputStream.readBytes()
-                if (bytes.isNotEmpty()) {
-                    com.example.cache.CacheManager.putCachedArtwork(context, song.path, bytes)
-                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bitmap != null) return bitmap
+                val request = okhttp3.Request.Builder().url(song.artworkUri).build()
+                com.example.data.SupabaseApiClient.sharedHttpClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val bytes = response.body?.bytes()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            com.example.cache.CacheManager.putCachedArtwork(context, song.path, bytes)
+                            decodeSampledBitmap(bytes)?.let { return it }
+                        }
+                    }
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 // Ignore and fall back
             }
         }
@@ -311,8 +358,7 @@ class MusicService : Service() {
             val bytes = EmbeddedArtworkExtractor.extractArtwork(file)
             if (bytes != null && bytes.isNotEmpty()) {
                 com.example.cache.CacheManager.putCachedArtwork(context, song.path, bytes)
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                if (bitmap != null) return bitmap
+                decodeSampledBitmap(bytes)?.let { return it }
             }
         }
 
@@ -321,8 +367,8 @@ class MusicService : Service() {
     }
 
     private fun generateDynamicPlaceholderBitmap(song: Song): Bitmap {
-        val size = 512
-        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val size = 256
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
         val canvas = android.graphics.Canvas(bitmap)
         
         // Generate deterministic gradient colors based on title and artist hash
@@ -362,10 +408,10 @@ class MusicService : Service() {
         val textPaint = android.graphics.Paint().apply {
             isAntiAlias = true
             color = android.graphics.Color.WHITE
-            textSize = 180f
+            textSize = 96f
             textAlign = android.graphics.Paint.Align.CENTER
             typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-            setShadowLayer(10f, 0f, 4f, android.graphics.Color.BLACK)
+            setShadowLayer(6f, 0f, 2f, android.graphics.Color.BLACK)
         }
         
         val text = song.title.firstOrNull()?.toString()?.uppercase() ?: "?"

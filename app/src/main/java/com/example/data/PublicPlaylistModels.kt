@@ -1,7 +1,9 @@
 package com.example.data
 
+import androidx.compose.runtime.Immutable
 import java.io.Serializable
 
+@Immutable
 data class PublicPlaylist(
     val id: String,
     val ownerUid: String,
@@ -16,6 +18,7 @@ data class PublicPlaylist(
     val songs: List<Song> = emptyList()
 ) : Serializable
 
+@Immutable
 data class PublicPlaylistSong(
     val id: String,
     val playlistId: String,

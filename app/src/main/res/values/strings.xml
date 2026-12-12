@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">Glass Music</string>
+    <string name="notification_channel_new_music_name">New Music Alerts</string>
+    <string name="notification_channel_new_music_description">Automatic alerts when new songs are published on Glass Music</string>
+    <string name="notification_new_song_title">New Music Available!</string>
+    <string name="deep_link_song_unavailable">This song is currently unavailable. Explore more tracks on Glass Music.</string>
 </resources>

@@ -50,15 +50,29 @@ fun SongRequestScreen(
     val isSubmitting by viewModel.isSubmittingRequest.collectAsState()
     val isSuccess by viewModel.requestSubmissionSuccess.collectAsState()
 
-    var songName by remember { mutableStateOf("") }
-    var artistName by remember { mutableStateOf("") }
+    val preselectedSong = viewModel.preselectedSongForRequest
+    val onlineSongs by viewModel.onlineSongs.collectAsState()
+    val allSongs by viewModel.allSongs.collectAsState()
+
+    var selectedSongId by remember { mutableStateOf(preselectedSong?.id) }
+    var songName by remember { mutableStateOf(preselectedSong?.title ?: "") }
+    var artistName by remember { mutableStateOf(preselectedSong?.artist ?: "") }
     var message by remember { mutableStateOf("") }
     var songNameError by remember { mutableStateOf(false) }
 
-    // Intercept hardware and software back button to smoothly return to Settings
+    LaunchedEffect(preselectedSong) {
+        if (preselectedSong != null) {
+            selectedSongId = preselectedSong.id
+            songName = preselectedSong.title
+            artistName = preselectedSong.artist
+        }
+    }
+
+    // Intercept hardware and software back button to return to the previous screen
     BackHandler {
+        viewModel.clearSongForRequest()
         viewModel.resetRequestSubmissionState()
-        viewModel.setScreen("settings")
+        viewModel.navigateBack()
     }
 
     Box(
@@ -89,8 +103,9 @@ fun SongRequestScreen(
             ) {
                 IconButton(
                     onClick = {
+                        viewModel.clearSongForRequest()
                         viewModel.resetRequestSubmissionState()
-                        viewModel.setScreen("settings")
+                        viewModel.navigateBack()
                     },
                     modifier = Modifier
                         .size(40.dp)
@@ -266,7 +281,9 @@ fun SongRequestScreen(
                                         songName = ""
                                         artistName = ""
                                         message = ""
+                                        selectedSongId = null
                                         songNameError = false
+                                        viewModel.clearSongForRequest()
                                         viewModel.resetRequestSubmissionState()
                                     },
                                     modifier = Modifier.weight(1f),
@@ -281,8 +298,9 @@ fun SongRequestScreen(
 
                                 Button(
                                     onClick = {
+                                        viewModel.clearSongForRequest()
                                         viewModel.resetRequestSubmissionState()
-                                        viewModel.setScreen("settings")
+                                        viewModel.navigateBack()
                                     },
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(12.dp),
@@ -466,10 +484,15 @@ fun SongRequestScreen(
                                         return@Button
                                     }
                                     focusManager.clearFocus()
+                                    val matchingSong = onlineSongs.firstOrNull { it.title.equals(songName.trim(), ignoreCase = true) }
+                                        ?: allSongs.firstOrNull { it.title.equals(songName.trim(), ignoreCase = true) }
+                                    val effectiveSongId = selectedSongId ?: matchingSong?.id
+
                                     viewModel.submitSongRequest(
                                         songName = songName,
                                         artistName = artistName,
-                                        message = message
+                                        message = message,
+                                        songId = effectiveSongId
                                     ) { success, msg ->
                                         if (!success) {
                                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()

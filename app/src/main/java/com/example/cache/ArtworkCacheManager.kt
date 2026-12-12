@@ -9,6 +9,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dedicated Artwork Cache Manager for Glass Music.
@@ -38,7 +40,12 @@ object ArtworkCacheManager {
     /** Rotating target watermark (14 MB) */
     const val TARGET_WATERMARK_BYTES: Long = 14L * 1024L * 1024L // 14.0 MB
 
+    private const val LRU_TOUCH_THROTTLE_MS = 60_000L
+    private const val EVICT_CHECK_COOLDOWN_MS = 8_000L
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val isEvictionRunning = AtomicBoolean(false)
+    private val lastEvictCheckMs = AtomicLong(0L)
 
     fun getCacheDir(context: Context): File {
         return File(context.cacheDir, "artwork_cache").apply {
@@ -61,14 +68,17 @@ object ArtworkCacheManager {
     }
 
     /**
-     * Retrieves cached artwork bytes and touches lastModified for LRU freshness.
+     * Retrieves cached artwork bytes with throttled lastModified touch for LRU freshness.
      */
     fun getArtwork(context: Context, identifier: String): ByteArray? {
         val key = computeCacheKey(identifier)
         val file = File(getCacheDir(context), "art_$key.bin")
         if (file.exists() && file.length() > 0) {
             try {
-                file.setLastModified(System.currentTimeMillis())
+                val now = System.currentTimeMillis()
+                if (now - file.lastModified() > LRU_TOUCH_THROTTLE_MS) {
+                    file.setLastModified(now)
+                }
                 return file.readBytes()
             } catch (e: Throwable) {
                 Log.w(TAG, "Failed reading artwork cache: ${e.message}")
@@ -78,7 +88,7 @@ object ArtworkCacheManager {
     }
 
     /**
-     * Saves artwork bytes and triggers rotating LRU eviction if approaching 20 MB.
+     * Saves artwork bytes and triggers coalesced rotating LRU eviction if approaching 20 MB.
      */
     fun putArtwork(context: Context, identifier: String, bytes: ByteArray) {
         if (bytes.isEmpty()) return
@@ -86,9 +96,16 @@ object ArtworkCacheManager {
         val file = File(getCacheDir(context), "art_$key.bin")
         try {
             file.writeBytes(bytes)
-            file.setLastModified(System.currentTimeMillis())
-            scope.launch {
-                enforceMaxSize(context)
+            val now = System.currentTimeMillis()
+            file.setLastModified(now)
+            if (now - lastEvictCheckMs.get() >= EVICT_CHECK_COOLDOWN_MS && isEvictionRunning.compareAndSet(false, true)) {
+                scope.launch {
+                    try {
+                        enforceMaxSize(context)
+                    } finally {
+                        isEvictionRunning.set(false)
+                    }
+                }
             }
         } catch (e: Throwable) {
             Log.w(TAG, "Failed writing artwork cache: ${e.message}")
@@ -120,7 +137,9 @@ object ArtworkCacheManager {
     suspend fun clearArtworkCache(context: Context) = withContext(Dispatchers.IO) {
         try {
             val dir = getCacheDir(context)
-            dir.listFiles()?.forEach { it.delete() }
+            dir.listFiles()?.forEach { child ->
+                if (child.isDirectory) child.deleteRecursively() else child.delete()
+            }
             Log.i(TAG, "Artwork cache cleared.")
         } catch (e: Throwable) {
             Log.e(TAG, "Error clearing artwork cache: ${e.message}")
@@ -133,7 +152,7 @@ object ArtworkCacheManager {
     fun getArtworkCacheSize(context: Context): Long {
         val dir = getCacheDir(context)
         if (!dir.exists()) return 0L
-        return dir.listFiles()?.sumOf { it.length() } ?: 0L
+        return dir.listFiles { file -> file.isFile && file.name.endsWith(".bin") }?.sumOf { it.length() } ?: 0L
     }
 
     /**
@@ -146,14 +165,15 @@ object ArtworkCacheManager {
     }
 
     /**
-     * Enforces the 20 MB maximum limit with rotating LRU eviction.
+     * Enforces the 20 MB maximum limit on .bin files with rotating LRU eviction.
      */
     suspend fun enforceMaxSize(context: Context) = withContext(Dispatchers.IO) {
         try {
+            lastEvictCheckMs.set(System.currentTimeMillis())
             val dir = getCacheDir(context)
             if (!dir.exists()) return@withContext
 
-            val files = dir.listFiles() ?: return@withContext
+            val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".bin") } ?: return@withContext
             var currentSize = files.sumOf { it.length() }
 
             if (currentSize >= SOFT_LIMIT_BYTES || currentSize > MAX_ARTWORK_CACHE_SIZE) {

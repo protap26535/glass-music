@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.aistudio.glassmusic.vwwmfh",
+      "sha256_cert_fingerprints": [
+        "55:69:0D:1B:D1:33:7B:6E:B8:5A:B9:D8:D9:BA:31:76:6B:EF:70:EB:A8:53:C6:A7:66:B0:1D:3B:89:38:E2:54"
+      ]
+    }
+  }
+]

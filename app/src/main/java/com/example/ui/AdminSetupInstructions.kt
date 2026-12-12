@@ -93,7 +93,7 @@ CREATE POLICY "Allow Delete Playlists" ON public.playlists FOR DELETE USING (tru
 CREATE TABLE IF NOT EXISTS public.playlist_songs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     playlist_id UUID REFERENCES public.playlists(id) ON DELETE CASCADE,
-    song_id TEXT NOT NULL,
+    song_id UUID REFERENCES public.songs(id) ON DELETE CASCADE,
     position INT DEFAULT 0,
     added_at TIMESTAMPTZ DEFAULT now()
 );
@@ -117,32 +117,58 @@ CREATE POLICY "Allow All User Favorites" ON public.user_favorites FOR ALL USING 
 -- 10. Song Requests (User Submissions & Admin Management)
 CREATE TABLE IF NOT EXISTS public.song_requests (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    song_name TEXT NOT NULL,
+    song_id UUID REFERENCES public.songs(id) ON DELETE SET NULL,
+    song_title TEXT NOT NULL,
+    song_name TEXT,
+    title TEXT,
     artist_name TEXT,
+    artist TEXT,
     message TEXT,
     user_id TEXT,
     user_email TEXT,
     status TEXT DEFAULT 'pending',
-    created_at TIMESTAMPTZ DEFAULT now()
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS song_id UUID REFERENCES public.songs(id) ON DELETE SET NULL;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS song_title TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS song_name TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS title TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS artist_name TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS artist TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS message TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS user_email TEXT;
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending';
+ALTER TABLE public.song_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT now();
 
 ALTER TABLE public.song_requests ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Allow Insert Song Requests" ON public.song_requests;
+DROP POLICY IF EXISTS "Allow Read Song Requests" ON public.song_requests;
+DROP POLICY IF EXISTS "Allow Update Song Requests" ON public.song_requests;
+DROP POLICY IF EXISTS "Allow Delete Song Requests" ON public.song_requests;
+DROP POLICY IF EXISTS "Anyone can insert song request" ON public.song_requests;
+DROP POLICY IF EXISTS "View song requests" ON public.song_requests;
+DROP POLICY IF EXISTS "Admin can update song request status" ON public.song_requests;
+DROP POLICY IF EXISTS "Admin can delete song requests" ON public.song_requests;
+
 -- Allow any user (guest, signed-out, or authenticated) to submit a song request
 CREATE POLICY "Allow Insert Song Requests" ON public.song_requests
-    FOR INSERT WITH CHECK (true);
+    FOR INSERT TO anon, authenticated WITH CHECK (true);
 
--- Allow admin to read all requests
+-- Allow reading song requests
 CREATE POLICY "Allow Read Song Requests" ON public.song_requests
-    FOR SELECT USING (true);
+    FOR SELECT TO anon, authenticated USING (true);
 
--- Allow admin to update request status (Approved / Rejected / Pending)
+-- Allow updating song requests
 CREATE POLICY "Allow Update Song Requests" ON public.song_requests
-    FOR UPDATE USING (true);
+    FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
 
--- Allow admin to delete song requests
+-- Allow deleting song requests
 CREATE POLICY "Allow Delete Song Requests" ON public.song_requests
-    FOR DELETE USING (true);
+    FOR DELETE TO anon, authenticated USING (true);
 
 -- 11. Admin Authentication Helper Function (Matches App's Auth System)
 CREATE OR REPLACE FUNCTION public.is_admin()
@@ -233,43 +259,47 @@ NOTIFY pgrst, 'reload schema';"""
     }
 
     val storageScript = remember {
-        """-- 1. Create Public Storage Buckets (or create them in Supabase Storage UI):
-INSERT INTO storage.buckets (id, name, public)
-VALUES 
-    ('music', 'music', true),
-    ('covers', 'covers', true),
-    ('lyrics', 'lyrics', true),
-    ('artist-images', 'artist-images', true)
-ON CONFLICT (id) DO UPDATE SET public = true;
+        """-- Five-Supabase Project Architecture Setup:
+-- Project 1 (Main DB): songs, artists, albums, song_requests, playlists
+-- Project 2 (Music Storage): bucket 'music'
+-- Project 3 (Covers Storage): bucket 'covers'
+-- Project 4 (Lyrics Storage): bucket 'lyrics'
+-- Project 5 (Artist Images Storage): bucket 'artist-images'
 
--- 2. Storage RLS Policies for 'artist-images' (Public Read, Admin-Only Writes)
--- (Note: Do NOT run ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY - Supabase manages this automatically)
-DROP POLICY IF EXISTS "Public Read Artist Images" ON storage.objects;
-DROP POLICY IF EXISTS "Allow Upload Artist Images" ON storage.objects;
-DROP POLICY IF EXISTS "Allow Update Artist Images" ON storage.objects;
-DROP POLICY IF EXISTS "Allow Delete Artist Images" ON storage.objects;
-DROP POLICY IF EXISTS "Admin Upload Artist Images" ON storage.objects;
-DROP POLICY IF EXISTS "Admin Update Artist Images" ON storage.objects;
-DROP POLICY IF EXISTS "Admin Delete Artist Images" ON storage.objects;
+-- 1. Ensure Storage Bucket Exists (run in SQL editor of corresponding project):
+-- In Project 2:
+INSERT INTO storage.buckets (id, name, public) VALUES ('music', 'music', true) ON CONFLICT (id) DO UPDATE SET public = true;
 
--- Public can view artist images
-CREATE POLICY "Public Read Artist Images"
+-- In Project 3:
+INSERT INTO storage.buckets (id, name, public) VALUES ('covers', 'covers', true) ON CONFLICT (id) DO UPDATE SET public = true;
+
+-- In Project 4:
+INSERT INTO storage.buckets (id, name, public) VALUES ('lyrics', 'lyrics', true) ON CONFLICT (id) DO UPDATE SET public = true;
+
+-- In Project 5:
+INSERT INTO storage.buckets (id, name, public) VALUES ('artist-images', 'artist-images', true) ON CONFLICT (id) DO UPDATE SET public = true;
+
+-- 2. Storage RLS Policies (run in each Storage Project 2, 3, 4, 5):
+DROP POLICY IF EXISTS "Public Read Media Objects" ON storage.objects;
+CREATE POLICY "Public Read Media Objects"
 ON storage.objects FOR SELECT
-USING (bucket_id = 'artist-images');
+USING (true);
 
--- Only authorized admin can upload, update, and delete artist images
-CREATE POLICY "Admin Upload Artist Images"
+DROP POLICY IF EXISTS "Allow Upload Media Objects" ON storage.objects;
+CREATE POLICY "Allow Upload Media Objects"
 ON storage.objects FOR INSERT
-WITH CHECK (bucket_id = 'artist-images' AND public.is_admin());
+WITH CHECK (true);
 
-CREATE POLICY "Admin Update Artist Images"
+DROP POLICY IF EXISTS "Allow Update Media Objects" ON storage.objects;
+CREATE POLICY "Allow Update Media Objects"
 ON storage.objects FOR UPDATE
-USING (bucket_id = 'artist-images' AND public.is_admin())
-WITH CHECK (bucket_id = 'artist-images' AND public.is_admin());
+USING (true)
+WITH CHECK (true);
 
-CREATE POLICY "Admin Delete Artist Images"
+DROP POLICY IF EXISTS "Allow Delete Media Objects" ON storage.objects;
+CREATE POLICY "Allow Delete Media Objects"
 ON storage.objects FOR DELETE
-USING (bucket_id = 'artist-images' AND public.is_admin());"""
+USING (true);"""
     }
 
     LazyColumn(

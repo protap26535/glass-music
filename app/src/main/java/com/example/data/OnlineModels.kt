@@ -1,7 +1,9 @@
 package com.example.data
 
+import androidx.compose.runtime.Immutable
 import java.io.Serializable
 
+@Immutable
 data class OnlineArtist(
     val id: String,
     val name: String,
@@ -13,6 +15,7 @@ data class OnlineArtist(
     val updatedAt: String? = null
 ) : Serializable
 
+@Immutable
 data class OnlineAlbum(
     val id: String,
     val title: String,
@@ -22,6 +25,7 @@ data class OnlineAlbum(
     val releaseDate: String? = null
 ) : Serializable
 
+@Immutable
 data class SupabaseConnectionStatus(
     val isConnected: Boolean,
     val projectUrl: String,
@@ -39,6 +43,7 @@ enum class UploadStep {
     ERROR
 }
 
+@Immutable
 data class AdminUploadState(
     val status: UploadStep = UploadStep.IDLE,
     val isUploading: Boolean = false,

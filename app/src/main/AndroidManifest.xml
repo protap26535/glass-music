@@ -14,6 +14,7 @@
     <application
         android:name=".MusicApplication"
         android:allowBackup="true"
+        android:enableOnBackInvokedCallback="true"
         android:hardwareAccelerated="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -41,12 +42,49 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="remixglass" />
             </intent-filter>
+
+            <!-- Verified Android App Links for custom domain: https://glassmusic.app/song/{id} -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="glassmusic.app"
+                    android:pathPrefix="/song" />
+                <data
+                    android:scheme="https"
+                    android:host="www.glassmusic.app"
+                    android:pathPrefix="/song" />
+            </intent-filter>
+
+            <!-- Active Supabase Edge Function URL deep linking for shared songs -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="oobzfsnjhpbcfhmubvgn.supabase.co"
+                    android:pathPrefix="/functions/v1/song" />
+            </intent-filter>
         </activity>
 
-        <!-- Disable FCM auto-init at startup to prevent background registration/topic sync errors in environments without Play Services/FCM -->
+        <!-- Enable FCM auto-init so token generation & topic subscriptions persist across reinstalls and background refreshes -->
         <meta-data
             android:name="firebase_messaging_auto_init_enabled"
-            android:value="false" />
+            android:value="true" />
+
+        <!-- Firebase & Android default notification small icon, accent color, and channel -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_notification" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/purple_500" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="new_music_alerts" />
 
         <service
             android:name=".firebase.AppFirebaseMessagingService"

@@ -29,6 +29,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.SongRequest
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -39,8 +40,8 @@ fun AdminSongRequestsManager(
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
-    val requests by viewModel.adminSongRequests.collectAsState()
-    val isLoading by viewModel.isAdminRequestsLoading.collectAsState()
+    val requests by viewModel.adminSongRequests.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isAdminRequestsLoading.collectAsStateWithLifecycle()
 
     var selectedStatusFilter by remember { mutableStateOf("all") }
     var searchQuery by remember { mutableStateOf("") }
@@ -332,6 +333,17 @@ fun AdminSongRequestsManager(
 
                     // Metadata
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!req.songId.isNullOrBlank()) {
+                            Row {
+                                Text("Song Reference ID: ", color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
+                                Text(
+                                    text = req.songId,
+                                    color = Color(0xFFC084FC),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                         Row {
                             Text("Submitted by: ", color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
                             Text(
@@ -552,6 +564,15 @@ fun SongRequestItemCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (!request.songId.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Ref: ${request.songId.take(8)}...",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Normal
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(8.dp))

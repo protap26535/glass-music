@@ -24,9 +24,14 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.data.AudioSourceResolver
 import com.example.data.Song
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.selects.onTimeout
 
 // --- Playback State Machine Models ---
 
@@ -117,6 +122,9 @@ class MusicPlaybackManager private constructor(context: Context) {
     private val _playbackErrorMessage = MutableStateFlow<String?>(null)
     val playbackErrorMessage: StateFlow<String?> = _playbackErrorMessage.asStateFlow()
 
+    private val _isMuted = MutableStateFlow(false)
+    val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+
     // Queue management
     private val originalQueue = mutableListOf<Song>()
     private val playQueue = mutableListOf<Song>()
@@ -156,10 +164,53 @@ class MusicPlaybackManager private constructor(context: Context) {
     private var pausedDueToFocusLoss = false
     private var audioFocusRequest: AudioFocusRequest? = null
 
+    // Passive analytics origin metadata (never affects ExoPlayer queue or playback behavior)
+    data class PlaybackOriginContext(
+        val contextType: String = "library",
+        val playlistId: String? = null,
+        val playlistName: String? = null
+    )
+
+    private val _playbackOriginContext = MutableStateFlow(PlaybackOriginContext())
+    val playbackOriginContext: StateFlow<PlaybackOriginContext> = _playbackOriginContext.asStateFlow()
+
+    @Volatile
+    private var wrappedPlaybackOwnerKey: String? = null
+
+    fun setWrappedPlaybackOwner(ownerPageKey: String?) {
+        wrappedPlaybackOwnerKey = ownerPageKey?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    fun getWrappedPlaybackOwner(): String? = wrappedPlaybackOwnerKey
+
+    fun setPlaybackOriginContext(
+        contextType: String = "library",
+        playlistId: String? = null,
+        playlistName: String? = null
+    ) {
+        val normalizedType = contextType.trim().ifBlank { "library" }
+        if (normalizedType != "wrapped") {
+            wrappedPlaybackOwnerKey = null
+        }
+        _playbackOriginContext.value = PlaybackOriginContext(
+            contextType = normalizedType,
+            playlistId = playlistId?.trim()?.takeIf { it.isNotBlank() },
+            playlistName = playlistName?.trim()?.takeIf { it.isNotBlank() }
+        )
+    }
+
     // Service callback
     var onStateChangedListener: (() -> Unit)? = null
     var onSongSkipped: ((Song) -> Unit)? = null
     var onSongCompleted: ((Song) -> Unit)? = null
+    var onAnalyticsTrackStarted: ((Song, Boolean) -> Unit)? = null
+    var onAnalyticsTrackCompleted: ((Song) -> Unit)? = null
+    var onAnalyticsSeekPerformed: ((Song?, Long, Long) -> Unit)? = null
+    var onAnalyticsTrackSkipped: ((Song, Long, Long) -> Unit)? = null
+    var onAnalyticsPlaybackError: ((Song?, String) -> Unit)? = null
+    var onAnalyticsSessionFlush: (() -> Unit)? = null
+    var onAnalyticsQueueAction: ((actionType: String, fromSong: Song?, toSong: Song?) -> Unit)? = null
+    var onAnalyticsTrackReplayed: ((Song) -> Unit)? = null
 
     // Audio Focus Listener
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
@@ -175,7 +226,7 @@ class MusicPlaybackManager private constructor(context: Context) {
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                player.volume = 1.0f
+                player.volume = if (_isMuted.value) 0f else 1.0f
                 if (pausedDueToFocusLoss && _playbackIntent.value == PlaybackIntent.PLAY) {
                     pausedDueToFocusLoss = false
                     play(trigger = PlaybackTrigger.AUDIO_FOCUS_GAIN)
@@ -204,9 +255,12 @@ class MusicPlaybackManager private constructor(context: Context) {
                 PlaybackState.PLAYING
             } else if (_isBuffering.value) {
                 PlaybackState.BUFFERING
+            } else if (_currentSong.value == null) {
+                PlaybackState.IDLE
             } else {
                 PlaybackState.PAUSED
             }
+            wakeProgressUpdater()
             onStateChangedListener?.invoke()
         }
 
@@ -254,6 +308,7 @@ class MusicPlaybackManager private constructor(context: Context) {
                     _playerState.value = PlaybackState.IDLE
                 }
             }
+            wakeProgressUpdater()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -263,6 +318,10 @@ class MusicPlaybackManager private constructor(context: Context) {
             _isBuffering.value = false
             _playerState.value = PlaybackState.ERROR
             _playbackErrorMessage.value = "Playback error: ${error.message ?: "Inaccessible audio URL"}"
+            try {
+                onAnalyticsPlaybackError?.invoke(currSong, error.message ?: "Inaccessible audio URL")
+            } catch (_: Throwable) {
+            }
             consecutiveErrorCount++
 
             // Only attempt auto-advance if playback was actively intended to play
@@ -300,11 +359,6 @@ class MusicPlaybackManager private constructor(context: Context) {
 
         val defaultHeaders = mutableMapOf<String, String>()
         defaultHeaders["Accept"] = "*/*"
-        val anonKey = com.example.data.SupabaseConfig.getSupabaseAnonKey()
-        if (anonKey.isNotBlank()) {
-            defaultHeaders["apikey"] = anonKey
-            defaultHeaders["Authorization"] = "Bearer $anonKey"
-        }
 
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
@@ -387,10 +441,40 @@ class MusicPlaybackManager private constructor(context: Context) {
                 INSTANCE ?: MusicPlaybackManager(context).also { INSTANCE = it }
             }
         }
+
+        internal fun shouldStopWrappedPlayback(
+            originContextType: String,
+            currentOwnerKey: String?,
+            activeStoryOwnerKey: String?
+        ): Boolean {
+            val isWrappedOwned = originContextType == "wrapped" || currentOwnerKey != null
+            if (!isWrappedOwned) return false
+            if (activeStoryOwnerKey == null) return true
+            return currentOwnerKey == null || currentOwnerKey != activeStoryOwnerKey
+        }
     }
 
-    // Dynamic, high-accuracy progress updater
+    // Event-driven progress updater: 0Hz when paused/idle, subscriber-aware cadence while playing
+    private val progressWakeSignal = Channel<Unit>(Channel.CONFLATED)
+
+    private fun wakeProgressUpdater() {
+        progressWakeSignal.trySend(Unit)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun setupProgressUpdater() {
+        // Wake immediately whenever UI attaches to currentProgress (e.g., screen turns on / player opens)
+        managerScope.launch {
+            _currentProgress.subscriptionCount
+                .map { it > 0 }
+                .distinctUntilChanged()
+                .collect { hasSubscribers ->
+                    if (hasSubscribers) {
+                        wakeProgressUpdater()
+                    }
+                }
+        }
+
         managerScope.launch {
             while (isActive) {
                 var isPlayingNow = false
@@ -405,15 +489,28 @@ class MusicPlaybackManager private constructor(context: Context) {
 
                     val effectiveDur = if (_duration.value > 0) _duration.value else Long.MAX_VALUE
                     val clampedPos = currentPos.coerceIn(0L, effectiveDur)
-                    _currentProgress.value = clampedPos
+                    if (_currentProgress.value != clampedPos) {
+                        _currentProgress.value = clampedPos
+                    }
 
                     if (_playbackIntent.value == PlaybackIntent.PLAY && _isPlaying.value != isPlayingNow) {
                         _isPlaying.value = isPlayingNow
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     // Safe error handling
                 }
-                delay(if (isPlayingNow) 40L else 250L)
+
+                if (!isPlayingNow) {
+                    // Suspend completely while paused/idle until play/seek/track/state change wakes us
+                    progressWakeSignal.receive()
+                } else {
+                    val hasUiObserver = _currentProgress.subscriptionCount.value > 0
+                    val intervalMs = if (hasUiObserver) 50L else 1000L
+                    select<Unit> {
+                        progressWakeSignal.onReceive { }
+                        onTimeout(intervalMs) { }
+                    }
+                }
             }
         }
     }
@@ -452,6 +549,10 @@ class MusicPlaybackManager private constructor(context: Context) {
         val song = playQueue[currentIndex]
         _currentSong.value = song
         com.example.firebase.FirebaseManager.logSongPlay(song)
+        try {
+            onAnalyticsTrackStarted?.invoke(song, autoPlay)
+        } catch (_: Throwable) {
+        }
         _currentProgress.value = 0L
         _duration.value = if (song.duration > 0) song.duration else 0L
         _lastTrigger.value = trigger
@@ -494,7 +595,7 @@ class MusicPlaybackManager private constructor(context: Context) {
 
             if (autoPlay && _playbackIntent.value == PlaybackIntent.PLAY) {
                 if (requestAudioFocus()) {
-                    player.volume = 1.0f
+                    player.volume = if (_isMuted.value) 0f else 1.0f
                     player.play()
                     _isPlaying.value = true
                     _playerState.value = PlaybackState.PLAYING
@@ -520,6 +621,10 @@ class MusicPlaybackManager private constructor(context: Context) {
         val completedSong = _currentSong.value
         if (completedSong != null) {
             try {
+                onAnalyticsTrackCompleted?.invoke(completedSong)
+            } catch (_: Throwable) {
+            }
+            try {
                 onSongCompleted?.invoke(completedSong)
             } catch (e: Exception) {
                 Log.w(TAG, "onSongCompleted listener error: ${e.message}")
@@ -532,6 +637,12 @@ class MusicPlaybackManager private constructor(context: Context) {
             seekTo(0L)
         } else if (_isRepeat.value) {
             // Repeat current track seamlessly
+            if (completedSong != null) {
+                try {
+                    onAnalyticsTrackReplayed?.invoke(completedSong)
+                } catch (_: Throwable) {
+                }
+            }
             playIndex(currentIndex, trigger = PlaybackTrigger.AUTO_NEXT, autoPlay = true)
         } else {
             // Advance to next track in queue
@@ -564,12 +675,17 @@ class MusicPlaybackManager private constructor(context: Context) {
         }
 
         if (requestAudioFocus()) {
-            player.volume = 1.0f
+            player.volume = if (_isMuted.value) 0f else 1.0f
             player.play()
             _isPlaying.value = true
             _playerState.value = PlaybackState.PLAYING
             onStateChangedListener?.invoke()
         }
+    }
+
+    fun setMuted(muted: Boolean) {
+        _isMuted.value = muted
+        player.volume = if (muted) 0f else 1.0f
     }
 
     /**
@@ -590,15 +706,88 @@ class MusicPlaybackManager private constructor(context: Context) {
         onStateChangedListener?.invoke()
     }
 
+    /**
+     * Stops and clears temporary Wrapped playback when leaving its owning Story Page
+     * or exiting Wrapped. Never interrupts playback initiated outside Wrapped.
+     */
+    fun stopWrappedPlayback(activeStoryOwnerKey: String? = null): Boolean {
+        val currentOwner = wrappedPlaybackOwnerKey
+        val originType = _playbackOriginContext.value.contextType
+        if (!shouldStopWrappedPlayback(originType, currentOwner, activeStoryOwnerKey)) {
+            return false
+        }
+
+        wrappedPlaybackOwnerKey = null
+        pausedDueToFocusLoss = false
+        consecutiveErrorCount = 0
+        _stopOnCurrentSongEnd.value = false
+        originalQueue.clear()
+        playQueue.clear()
+        currentIndex = -1
+
+        _playbackIntent.value = PlaybackIntent.PAUSED
+        _lastTrigger.value = PlaybackTrigger.LIFECYCLE
+        _isBuffering.value = false
+        _isPlaying.value = false
+        _playerState.value = PlaybackState.IDLE
+        _playbackErrorMessage.value = null
+        _currentProgress.value = 0L
+        _duration.value = 0L
+        _currentSong.value = null
+        _playbackOriginContext.value = PlaybackOriginContext()
+
+        try {
+            player.playWhenReady = false
+            player.stop()
+            player.clearMediaItems()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error stopping Wrapped playback: ${e.message}")
+        }
+        abandonAudioFocusIfNeeded()
+        wakeProgressUpdater()
+        onStateChangedListener?.invoke()
+        return true
+    }
+
+    private fun abandonAudioFocusIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { req ->
+                    audioManager.abandonAudioFocusRequest(req)
+                }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(audioFocusListener)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     fun handleNext(trigger: PlaybackTrigger = PlaybackTrigger.USER_PLAY) {
         if (playQueue.isEmpty()) return
 
-        // Detect early skip by user interaction
+        var nextIdx = currentIndex + 1
+        if (nextIdx >= playQueue.size) {
+            nextIdx = 0 // Loop back
+        }
+
+        // Detect skip/queue transition by user interaction
         val current = _currentSong.value
         val isUserInitiated = trigger == PlaybackTrigger.USER_PLAY || trigger == PlaybackTrigger.MEDIA_SESSION || trigger == PlaybackTrigger.NOTIFICATION
+        if (isUserInitiated) {
+            try {
+                onAnalyticsQueueAction?.invoke("queue_next", current, playQueue.getOrNull(nextIdx))
+            } catch (_: Throwable) {
+            }
+        }
         if (current != null && isUserInitiated) {
-            val currentPos = player.currentPosition
-            val actualDur = player.duration
+            val currentPos = player.currentPosition.coerceAtLeast(0L)
+            val actualDur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: _duration.value
+            try {
+                onAnalyticsTrackSkipped?.invoke(current, currentPos, actualDur)
+            } catch (_: Throwable) {
+            }
             val isEarlySkip = currentPos in 1..25000L || (actualDur > 0 && currentPos < actualDur * 0.35)
             if (isEarlySkip) {
                 try {
@@ -607,11 +796,6 @@ class MusicPlaybackManager private constructor(context: Context) {
                     Log.w(TAG, "onSongSkipped listener error: ${e.message}")
                 }
             }
-        }
-
-        var nextIdx = currentIndex + 1
-        if (nextIdx >= playQueue.size) {
-            nextIdx = 0 // Loop back
         }
 
         val shouldAutoPlay = _playbackIntent.value == PlaybackIntent.PLAY || trigger == PlaybackTrigger.USER_PLAY
@@ -623,11 +807,21 @@ class MusicPlaybackManager private constructor(context: Context) {
 
         val currentPos = player.currentPosition
         if (currentPos > 3000L) {
+            _currentSong.value?.let { current ->
+                try {
+                    onAnalyticsQueueAction?.invoke("replay", current, current)
+                } catch (_: Throwable) {
+                }
+            }
             seekTo(0L)
         } else {
             var prevIdx = currentIndex - 1
             if (prevIdx < 0) {
                 prevIdx = playQueue.size - 1 // Loop to end
+            }
+            try {
+                onAnalyticsQueueAction?.invoke("queue_previous", _currentSong.value, playQueue.getOrNull(prevIdx))
+            } catch (_: Throwable) {
             }
             val shouldAutoPlay = _playbackIntent.value == PlaybackIntent.PLAY || trigger == PlaybackTrigger.USER_PLAY
             playIndex(prevIdx, trigger = trigger, autoPlay = shouldAutoPlay)
@@ -635,11 +829,17 @@ class MusicPlaybackManager private constructor(context: Context) {
     }
 
     fun seekTo(progressMs: Long) {
+        val prevPos = player.currentPosition.coerceAtLeast(0L)
         val actualDur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: _duration.value
         val maxBound = if (actualDur > 0) actualDur else Long.MAX_VALUE
         val safePos = progressMs.coerceIn(0L, maxBound)
+        try {
+            onAnalyticsSeekPerformed?.invoke(_currentSong.value, prevPos, safePos)
+        } catch (_: Throwable) {
+        }
         player.seekTo(safePos)
         _currentProgress.value = safePos
+        wakeProgressUpdater()
     }
 
     fun toggleShuffle() {
