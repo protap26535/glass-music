@@ -45,7 +45,53 @@ Glass Music bridges local media library management with cloud-backed community p
 
 ## 📱 Screenshots
 
-> *Placeholder: Add showcase mockups or device screen captures in `/assets/screenshots/` to highlight the Player view, Liquid Glass dashboard, and Wrapped Story pages.*
+Explore the luxurious **Liquid Glass** UI, immersive music player, synchronized lyrics, admin tools, and 365-day Music Wrapped storytelling experience of Glass Music:
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <b>Home & Online Streaming</b><br><br>
+      <img src="assets/screenshots/home.png" width="280" alt="Glass Music Home Screen"><br>
+      <sub><i>Liquid Glass home dashboard with online streaming spotlight and quick navigation</i></sub>
+    </td>
+    <td align="center" width="50%">
+      <b>Immersive Music Player</b><br><br>
+      <img src="assets/screenshots/music-player.png" width="280" alt="Glass Music Player Screen"><br>
+      <sub><i>Dynamic ambient backdrop, stream indicators, and playback controls</i></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Artists & Discography</b><br><br>
+      <img src="assets/screenshots/artists.png" width="280" alt="Glass Music Artist Detail Screen"><br>
+      <sub><i>Featured artist spotlight with curated song collections</i></sub>
+    </td>
+    <td align="center" width="50%">
+      <b>Synchronized Lyrics & Karaoke</b><br><br>
+      <img src="assets/screenshots/lyrics.png" width="280" alt="Glass Music Synchronized Lyrics Screen"><br>
+      <sub><i>Real-time karaoke sync mode with glowing lyric highlight</i></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Glass Music Wrapped</b><br><br>
+      <img src="assets/screenshots/wrapped.png" width="280" alt="Glass Music Wrapped Story Screen"><br>
+      <sub><i>Cinematic story storytelling with top artists, songs, and minutes listened</i></sub>
+    </td>
+    <td align="center" width="50%">
+      <b>Playlists & Smart Mixes</b><br><br>
+      <img src="assets/screenshots/playlists.png" width="280" alt="Glass Music Playlists Screen"><br>
+      <sub><i>Smart favorites, recently played, and auto-generated Wrapped playlists</i></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="100%" colspan="2">
+      <b>Settings & Account Preferences</b><br><br>
+      <img src="assets/screenshots/settings.png" width="280" alt="Glass Music Settings Screen"><br>
+      <sub><i>Account management, cache controls, equalizer effects, and song requests</i></sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
