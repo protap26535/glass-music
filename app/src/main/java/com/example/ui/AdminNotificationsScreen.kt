@@ -1,14 +1,18 @@
 package com.example.ui
 
 import android.widget.Toast
-import androidx.compose.animation.*
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -17,19 +21,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.Song
 import com.example.firebase.AdminNotificationManager
 import com.example.firebase.FirebaseManager
-import com.example.firebase.PushNotificationRecord
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -48,12 +51,12 @@ import java.util.Locale
 @Composable
 fun AdminNotificationScreen(
     viewModel: MusicViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bottomPadding: Dp = 110.dp
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val onlineSongs: List<Song> by viewModel.onlineFeaturedSongs.collectAsStateWithLifecycle()
-    val currentUser by FirebaseManager.currentUser.collectAsStateWithLifecycle()
 
     // Form inputs
     var notificationTitle by remember { mutableStateOf("") }
@@ -79,94 +82,75 @@ fun AdminNotificationScreen(
     var lastDispatchResult by remember { mutableStateOf<String?>(null) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(bottom = 24.dp)
+    val dateFormat = remember { SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault()) }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = bottomPadding + 24.dp)
     ) {
-        // --- Header Badge Card ---
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.12f)
-                .padding(16.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(Color(0xFFF59E0B), Color(0xFFEF4444))
-                            )
-                        ),
-                    contentAlignment = Alignment.Center
+        // --- Header Card ---
+        item {
+            AdminSurfaceCard(alpha = 0.09f) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        Icons.Default.NotificationsActive,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
+                    AdminIconBadge(
+                        icon = Icons.Default.NotificationsActive,
+                        tint = AdminPalette.AccentWarning,
+                        size = 44.dp,
+                        iconSize = 22.dp,
+                        cornerRadius = 12.dp
                     )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Admin Notification Studio",
-                            color = Color.White,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color(0xFF10B981).copy(alpha = 0.2f))
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "FCM Cloud",
-                                color = Color(0xFF10B981),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
+                                text = "Push Broadcast Studio",
+                                color = AdminPalette.TextPrimary,
+                                fontSize = 16.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            AdminStatusPill(
+                                label = "FCM Cloud",
+                                color = AdminPalette.AccentSuccess
                             )
                         }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Dispatch authenticated push notifications to listeners",
+                            color = AdminPalette.TextSecondary,
+                            fontSize = 12.sp
+                        )
                     }
-                    Text(
-                        text = "Securely dispatch push notifications via Cloud Functions to listeners",
-                        color = Color.White.copy(alpha = 0.65f),
-                        fontSize = 11.5.sp
-                    )
-                }
-                IconButton(
-                    onClick = {
-                        tempEndpointInput = currentEndpointUrl
-                        showEndpointConfigDialog = true
-                    },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Settings,
-                        contentDescription = "Cloud Function Config",
-                        tint = Color.White.copy(alpha = 0.75f),
-                        modifier = Modifier.size(19.dp)
-                    )
+                    IconButton(
+                        onClick = {
+                            tempEndpointInput = currentEndpointUrl
+                            showEndpointConfigDialog = true
+                        },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = "Cloud Function Config",
+                            tint = AdminPalette.TextSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
-
         // --- Notification Composer Box ---
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.10f)
-                .padding(16.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            AdminSurfaceCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -174,78 +158,70 @@ fun AdminNotificationScreen(
                 ) {
                     Text(
                         text = "Compose Push Notification",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
+                        color = AdminPalette.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
                         fontSize = 15.sp
                     )
                     Text(
-                        text = "Admin: ${FirebaseManager.ADMIN_EMAIL.take(15)}...",
-                        color = Color(0xFFF59E0B),
-                        fontSize = 11.sp,
+                        text = FirebaseManager.ADMIN_EMAIL.substringBefore("@"),
+                        color = AdminPalette.AccentWarning,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
 
-                // Notification Title
+                Spacer(modifier = Modifier.height(14.dp))
+
                 OutlinedTextField(
                     value = notificationTitle,
                     onValueChange = { notificationTitle = it },
                     label = { Text("Notification Title *") },
-                    placeholder = { Text("e.g., 🔥 Exclusive Drop: Midnight Acoustic") },
+                    placeholder = { Text("e.g., Exclusive Drop: Midnight Acoustic") },
                     singleLine = true,
+                    shape = RoundedCornerShape(13.dp),
                     trailingIcon = {
                         if (notificationTitle.isNotEmpty()) {
                             IconButton(onClick = { notificationTitle = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.5f), modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = AdminPalette.TextSecondary, modifier = Modifier.size(16.dp))
                             }
                         }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("notification_title_input"),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color(0xFFF59E0B),
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                        focusedLabelColor = Color(0xFFF59E0B),
-                        unfocusedLabelColor = Color.White.copy(alpha = 0.6f)
-                    )
+                    colors = adminOutlinedFieldColors(AdminPalette.AccentWarning)
                 )
 
-                // Message Body
+                Spacer(modifier = Modifier.height(12.dp))
+
                 OutlinedTextField(
                     value = notificationBody,
                     onValueChange = { notificationBody = it },
                     label = { Text("Message Body *") },
-                    placeholder = { Text("Stream the newest remastered acoustic mix right now in studio fidelity...") },
+                    placeholder = { Text("Stream the newest remastered acoustic mix right now...") },
                     minLines = 3,
                     maxLines = 5,
+                    shape = RoundedCornerShape(13.dp),
                     trailingIcon = {
                         if (notificationBody.isNotEmpty()) {
                             IconButton(onClick = { notificationBody = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.5f), modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = AdminPalette.TextSecondary, modifier = Modifier.size(16.dp))
                             }
                         }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("notification_body_input"),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color(0xFFF59E0B),
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                        focusedLabelColor = Color(0xFFF59E0B),
-                        unfocusedLabelColor = Color.White.copy(alpha = 0.6f)
-                    )
+                    colors = adminOutlinedFieldColors(AdminPalette.AccentWarning)
                 )
 
-                // Target Audience Selector (All Users / Specific)
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Target Audience Selector
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = "Target Audience",
-                        color = Color.White.copy(alpha = 0.85f),
+                        color = AdminPalette.TextSecondary,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -264,11 +240,21 @@ fun AdminNotificationScreen(
                                     modifier = Modifier.size(15.dp)
                                 )
                             },
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.testTag("target_all_users_chip"),
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFFF59E0B).copy(alpha = 0.25f),
-                                selectedLabelColor = Color(0xFFF59E0B),
-                                selectedLeadingIconColor = Color(0xFFF59E0B)
+                                selectedContainerColor = AdminPalette.AccentWarningSoft,
+                                selectedLabelColor = AdminPalette.AccentWarning,
+                                selectedLeadingIconColor = AdminPalette.AccentWarning,
+                                containerColor = AdminPalette.SubtleSurface,
+                                labelColor = AdminPalette.TextSecondary,
+                                iconColor = AdminPalette.TextSecondary
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = targetAudience == "all_users",
+                                borderColor = AdminPalette.BorderHairline,
+                                selectedBorderColor = AdminPalette.AccentWarning.copy(alpha = 0.55f)
                             )
                         )
 
@@ -283,16 +269,25 @@ fun AdminNotificationScreen(
                                     modifier = Modifier.size(15.dp)
                                 )
                             },
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.testTag("target_specific_chip"),
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFF38BDF8).copy(alpha = 0.25f),
-                                selectedLabelColor = Color(0xFF38BDF8),
-                                selectedLeadingIconColor = Color(0xFF38BDF8)
+                                selectedContainerColor = AdminPalette.AccentPrimarySoft,
+                                selectedLabelColor = AdminPalette.AccentPrimary,
+                                selectedLeadingIconColor = AdminPalette.AccentPrimary,
+                                containerColor = AdminPalette.SubtleSurface,
+                                labelColor = AdminPalette.TextSecondary,
+                                iconColor = AdminPalette.TextSecondary
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = targetAudience == "specific",
+                                borderColor = AdminPalette.BorderHairline,
+                                selectedBorderColor = AdminPalette.AccentPrimary.copy(alpha = 0.55f)
                             )
                         )
                     }
 
-                    // Specific Recipient Input Field (shown when "Specific" is selected)
                     AnimatedVisibility(
                         visible = targetAudience == "specific",
                         enter = fadeIn() + expandVertically(),
@@ -302,7 +297,7 @@ fun AdminNotificationScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 4.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             OutlinedTextField(
                                 value = specificRecipient,
@@ -310,38 +305,39 @@ fun AdminNotificationScreen(
                                 label = { Text("Recipient Identifier (Email, UID, or FCM Token) *") },
                                 placeholder = { Text("e.g., listener@domain.com or fcm_token...") },
                                 singleLine = true,
+                                shape = RoundedCornerShape(13.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("specific_recipient_input"),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White,
-                                    focusedBorderColor = Color(0xFF38BDF8),
-                                    unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                                    focusedLabelColor = Color(0xFF38BDF8),
-                                    unfocusedLabelColor = Color.White.copy(alpha = 0.6f)
-                                )
+                                colors = adminOutlinedFieldColors()
                             )
 
-                            // Quick helper chips
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 SuggestionChip(
                                     onClick = { specificRecipient = FirebaseManager.ADMIN_EMAIL },
-                                    label = { Text("Admin Account", fontSize = 10.5.sp) },
+                                    label = { Text("Admin Account", fontSize = 11.sp) },
                                     colors = SuggestionChipDefaults.suggestionChipColors(
-                                        containerColor = Color.White.copy(alpha = 0.06f),
-                                        labelColor = Color(0xFF38BDF8)
+                                        containerColor = AdminPalette.SubtleSurface,
+                                        labelColor = AdminPalette.AccentPrimary
+                                    ),
+                                    border = SuggestionChipDefaults.suggestionChipBorder(
+                                        enabled = true,
+                                        borderColor = AdminPalette.BorderHairline
                                     )
                                 )
                                 SuggestionChip(
                                     onClick = { specificRecipient = "topic:vip_listeners" },
-                                    label = { Text("VIP Listeners Topic", fontSize = 10.5.sp) },
+                                    label = { Text("VIP Listeners Topic", fontSize = 11.sp) },
                                     colors = SuggestionChipDefaults.suggestionChipColors(
-                                        containerColor = Color.White.copy(alpha = 0.06f),
-                                        labelColor = Color.White.copy(alpha = 0.8f)
+                                        containerColor = AdminPalette.SubtleSurface,
+                                        labelColor = AdminPalette.TextSecondary
+                                    ),
+                                    border = SuggestionChipDefaults.suggestionChipBorder(
+                                        enabled = true,
+                                        borderColor = AdminPalette.BorderHairline
                                     )
                                 )
                             }
@@ -349,146 +345,155 @@ fun AdminNotificationScreen(
                     }
                 }
 
-                // Deep Link Picker (Song)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Deep Link Picker
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White.copy(alpha = 0.05f))
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(AdminPalette.SubtleSurface)
+                        .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(13.dp))
                         .clickable { showSongPickerDialog = true }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        Icons.Default.Link,
-                        contentDescription = null,
-                        tint = Color(0xFF38BDF8),
-                        modifier = Modifier.size(18.dp)
+                    AdminIconBadge(
+                        icon = Icons.Default.Link,
+                        tint = AdminPalette.AccentPrimary,
+                        size = 32.dp,
+                        iconSize = 16.dp,
+                        cornerRadius = 9.dp
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (selectedSong != null) "Attached Track: ${selectedSong?.title}" else "Attach Song Deep Link (Optional)",
-                            color = Color.White,
+                            text = if (selectedSong != null) "Attached: ${selectedSong?.title}" else "Attach Song Deep Link (Optional)",
+                            color = AdminPalette.TextPrimary,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (selectedSong != null) "Tapping notification opens & streams this song immediately" else "Tap to choose a track from your library",
-                            color = Color.White.copy(alpha = 0.5f),
+                            text = if (selectedSong != null) "Tapping notification opens & streams this track" else "Choose a track from your online library",
+                            color = AdminPalette.TextSecondary,
                             fontSize = 11.sp
                         )
                     }
                     if (selectedSong != null) {
                         IconButton(
                             onClick = { selectedSong = null },
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(28.dp)
                         ) {
                             Icon(
                                 Icons.Default.Close,
                                 contentDescription = "Clear",
-                                tint = Color.White.copy(alpha = 0.6f),
-                                modifier = Modifier.size(14.dp)
+                                tint = AdminPalette.TextSecondary,
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     } else {
                         Icon(
                             Icons.Default.ChevronRight,
                             contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.4f),
+                            tint = AdminPalette.TextTertiary,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                 }
 
-                // Image Banner URL (Optional)
+                Spacer(modifier = Modifier.height(12.dp))
+
                 OutlinedTextField(
                     value = notificationImageUrl,
                     onValueChange = { notificationImageUrl = it },
                     label = { Text("Banner Image URL (Optional)") },
                     placeholder = { Text("https://...") },
                     singleLine = true,
+                    shape = RoundedCornerShape(13.dp),
                     trailingIcon = {
                         if (notificationImageUrl.isNotEmpty()) {
                             IconButton(onClick = { notificationImageUrl = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.5f), modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = AdminPalette.TextSecondary, modifier = Modifier.size(16.dp))
                             }
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color(0xFFF59E0B),
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                        focusedLabelColor = Color(0xFFF59E0B),
-                        unfocusedLabelColor = Color.White.copy(alpha = 0.6f)
-                    )
+                    colors = adminOutlinedFieldColors(AdminPalette.AccentWarning)
                 )
+
+                Spacer(modifier = Modifier.height(12.dp))
 
                 // Cloud Function Endpoint indicator
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.White.copy(alpha = 0.04f))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AdminPalette.InsetSurface)
+                        .border(0.5.dp, AdminPalette.BorderHairline, RoundedCornerShape(10.dp))
+                        .clickable {
+                            tempEndpointInput = currentEndpointUrl
+                            showEndpointConfigDialog = true
+                        }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         Icons.Default.CloudQueue,
                         contentDescription = null,
-                        tint = Color(0xFF10B981),
-                        modifier = Modifier.size(14.dp)
+                        tint = AdminPalette.AccentSuccess,
+                        modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Cloud Function: ${currentEndpointUrl.take(45)}...",
-                        color = Color.White.copy(alpha = 0.6f),
-                        fontSize = 10.5.sp,
+                        text = currentEndpointUrl,
+                        color = AdminPalette.TextSecondary,
+                        fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Edit",
-                        color = Color(0xFF38BDF8),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clickable {
-                            tempEndpointInput = currentEndpointUrl
-                            showEndpointConfigDialog = true
-                        }
+                        text = "Configure",
+                        color = AdminPalette.AccentPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
 
                 if (!lastDispatchResult.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val isError = lastDispatchResult!!.startsWith("Dispatch error", ignoreCase = true)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF10B981).copy(alpha = 0.15f))
+                            .background(if (isError) AdminPalette.AccentDangerSoft else AdminPalette.AccentSuccessSoft)
+                            .border(
+                                0.5.dp,
+                                (if (isError) AdminPalette.AccentDanger else AdminPalette.AccentSuccess).copy(alpha = 0.35f),
+                                RoundedCornerShape(10.dp)
+                            )
                             .padding(10.dp)
                     ) {
                         Text(
                             text = lastDispatchResult!!,
-                            color = Color(0xFF34D399),
+                            color = if (isError) AdminPalette.AccentDanger else AdminPalette.AccentSuccess,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 // Action Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Dispatch via Cloud Function
                     Button(
                         onClick = {
                             if (notificationTitle.isBlank() || notificationBody.isBlank()) {
@@ -530,17 +535,17 @@ fun AdminNotificationScreen(
                             }
                         },
                         enabled = !isSending && notificationTitle.isNotBlank() && notificationBody.isNotBlank() &&
-                                !(targetAudience == "specific" && specificRecipient.isBlank()),
+                            !(targetAudience == "specific" && specificRecipient.isBlank()),
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp)
+                            .height(48.dp)
                             .testTag("dispatch_notification_button"),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(13.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFF59E0B),
+                            containerColor = AdminPalette.AccentWarning,
                             contentColor = Color.Black,
-                            disabledContainerColor = Color(0xFFF59E0B).copy(alpha = 0.3f),
-                            disabledContentColor = Color.Black.copy(alpha = 0.5f)
+                            disabledContainerColor = AdminPalette.AccentWarning.copy(alpha = 0.3f),
+                            disabledContentColor = Color.Black.copy(alpha = 0.55f)
                         )
                     ) {
                         if (isSending) {
@@ -551,14 +556,13 @@ fun AdminNotificationScreen(
                             Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                if (targetAudience == "specific") "Send to Recipient" else "Broadcast All",
+                                text = if (targetAudience == "specific") "Send to Recipient" else "Broadcast All",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp
                             )
                         }
                     }
 
-                    // Test locally on device
                     OutlinedButton(
                         onClick = {
                             if (notificationTitle.isBlank()) {
@@ -574,167 +578,125 @@ fun AdminNotificationScreen(
                             Toast.makeText(context, "Test notification dispatched to your status bar!", Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier
-                            .height(46.dp)
+                            .height(48.dp)
                             .testTag("test_device_notification_button"),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                        shape = RoundedCornerShape(13.dp),
+                        border = BorderStroke(0.75.dp, AdminPalette.BorderMedium),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AdminPalette.TextPrimary)
                     ) {
                         Icon(Icons.Default.Vibration, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Device Test", fontSize = 12.sp)
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Test", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
-
-        // --- Notification History Section ---
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Dispatch History (${historyList.size})",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp
+        // --- Notification History Header ---
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            AdminSectionHeader(
+                title = "Dispatch History (${historyList.size})",
+                subtitle = "Recent broadcasts sent from this device",
+                trailing = if (historyList.isNotEmpty()) {
+                    {
+                        TextButton(
+                            onClick = { showClearHistoryDialog = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Clear All", color = AdminPalette.AccentDanger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                } else null
             )
-            if (historyList.isNotEmpty()) {
-                TextButton(
-                    onClick = { showClearHistoryDialog = true },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                ) {
-                    Text("Clear All", color = Color(0xFFEF4444), fontSize = 12.sp)
-                }
-            }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
         if (historyList.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlass(cornerRadius = 16.dp, borderWidth = 0.75.dp, alpha = 0.05f)
-                    .padding(20.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        Icons.Default.NotificationsNone,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.3f),
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "No previous notifications dispatched yet.",
-                        color = Color.White.copy(alpha = 0.5f),
-                        fontSize = 13.sp
-                    )
-                }
+            item {
+                AdminEmptyStateCard(
+                    icon = Icons.Default.NotificationsNone,
+                    title = "No Broadcasts Yet",
+                    subtitle = "Dispatched push notifications will be logged here for quick re-testing."
+                )
             }
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val dateFormat = SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault())
-                historyList.forEach { record ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .liquidGlass(cornerRadius = 14.dp, borderWidth = 0.75.dp, alpha = 0.08f)
-                            .padding(12.dp)
+            items(historyList, key = { "${it.timestamp}_${it.title}" }) { record ->
+                AdminSurfaceCard(
+                    cornerRadius = 15.dp,
+                    alpha = 0.065f,
+                    contentPadding = PaddingValues(13.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = record.title,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = dateFormat.format(Date(record.timestamp)),
-                                    color = Color.White.copy(alpha = 0.45f),
-                                    fontSize = 11.sp
-                                )
-                            }
-                            Text(
-                                text = record.message,
-                                color = Color.White.copy(alpha = 0.75f),
-                                fontSize = 12.5.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                        Text(
+                            text = record.title,
+                            color = AdminPalette.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = dateFormat.format(Date(record.timestamp)),
+                            color = AdminPalette.TextTertiary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = record.message,
+                        color = AdminPalette.TextSecondary,
+                        fontSize = 12.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        lineHeight = 17.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val isSpecific = record.target.contains("Specific", ignoreCase = true)
+                            AdminStatusPill(
+                                label = record.target,
+                                color = if (isSpecific) AdminPalette.AccentPrimary else AdminPalette.AccentWarning
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(
-                                                if (record.target.contains("Specific", ignoreCase = true))
-                                                    Color(0xFF38BDF8).copy(alpha = 0.2f)
-                                                else
-                                                    Color(0xFFF59E0B).copy(alpha = 0.2f)
-                                            )
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = record.target,
-                                            color = if (record.target.contains("Specific", ignoreCase = true)) Color(0xFF38BDF8) else Color(0xFFF59E0B),
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    if (!record.songTitle.isNullOrBlank()) {
-                                        Text(
-                                            text = "• 🎵 ${record.songTitle}",
-                                            color = Color(0xFF38BDF8),
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-
-                                TextButton(
-                                    onClick = {
-                                        AdminNotificationManager.postDeviceTestNotification(
-                                            context = context,
-                                            title = record.title,
-                                            message = record.message,
-                                            songId = record.songId
-                                        )
-                                        Toast.makeText(context, "Dispatched notification preview!", Toast.LENGTH_SHORT).show()
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) {
-                                    Text("Re-test", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
-                                }
+                            if (!record.songTitle.isNullOrBlank()) {
+                                Text(
+                                    text = "· ${record.songTitle}",
+                                    color = AdminPalette.AccentPrimary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
+                        }
+
+                        TextButton(
+                            onClick = {
+                                AdminNotificationManager.postDeviceTestNotification(
+                                    context = context,
+                                    title = record.title,
+                                    message = record.message,
+                                    songId = record.songId
+                                )
+                                Toast.makeText(context, "Dispatched notification preview!", Toast.LENGTH_SHORT).show()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("Re-test", color = AdminPalette.AccentPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                 }
@@ -746,13 +708,14 @@ fun AdminNotificationScreen(
     if (showSongPickerDialog) {
         AlertDialog(
             onDismissRequest = { showSongPickerDialog = false },
-            containerColor = Color(0xFF0F172A),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
                     text = "Select Song for Deep Link",
-                    color = Color.White,
+                    color = AdminPalette.TextPrimary,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
+                    fontSize = 16.5.sp
                 )
             },
             text = {
@@ -764,29 +727,35 @@ fun AdminNotificationScreen(
                     if (onlineSongs.isEmpty()) {
                         Text(
                             text = "No online songs available in library to link.",
-                            color = Color.White.copy(alpha = 0.6f),
+                            color = AdminPalette.TextSecondary,
                             fontSize = 13.sp
                         )
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(onlineSongs, key = { if (it.id.isNotBlank()) it.id else it.path }) { song: Song ->
+                                val isChosen = selectedSong?.id == song.id
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (selectedSong?.id == song.id) Color(0xFF38BDF8).copy(alpha = 0.2f) else Color.White.copy(alpha = 0.05f))
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(if (isChosen) AdminPalette.AccentPrimarySoft else AdminPalette.SubtleSurface)
+                                        .border(
+                                            0.5.dp,
+                                            if (isChosen) AdminPalette.AccentPrimary.copy(alpha = 0.45f) else AdminPalette.BorderHairline,
+                                            RoundedCornerShape(11.dp)
+                                        )
                                         .clickable {
                                             selectedSong = song
                                             showSongPickerDialog = false
                                         }
-                                        .padding(10.dp),
+                                        .padding(11.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = AdminPalette.AccentPrimary, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(song.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
-                                        Text(song.artist, color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, maxLines = 1)
+                                        Text(song.title, color = AdminPalette.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(song.artist, color = AdminPalette.TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -797,7 +766,7 @@ fun AdminNotificationScreen(
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { showSongPickerDialog = false }) {
-                    Text("Close", color = Color.White.copy(alpha = 0.7f))
+                    Text("Close", color = AdminPalette.TextSecondary)
                 }
             }
         )
@@ -807,20 +776,21 @@ fun AdminNotificationScreen(
     if (showEndpointConfigDialog) {
         AlertDialog(
             onDismissRequest = { showEndpointConfigDialog = false },
-            containerColor = Color(0xFF0F172A),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Cloud Function Endpoint", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AdminIconBadge(icon = Icons.Default.Security, tint = AdminPalette.AccentSuccess, size = 32.dp, iconSize = 16.dp)
+                    Text("Cloud Function Endpoint", color = AdminPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.5.sp)
                 }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = "Configures the backend Cloud Function URL triggered by the Admin area to dispatch FCM notifications.",
-                        color = Color.White.copy(alpha = 0.75f),
-                        fontSize = 12.5.sp
+                        color = AdminPalette.TextSecondary,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp
                     )
 
                     OutlinedTextField(
@@ -829,35 +799,34 @@ fun AdminNotificationScreen(
                         label = { Text("Cloud Function URL") },
                         placeholder = { Text("https://us-central1-...") },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF10B981),
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f)
-                        )
+                        colors = adminOutlinedFieldColors(AdminPalette.AccentSuccess)
                     )
 
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.White.copy(alpha = 0.05f))
-                            .padding(8.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AdminPalette.InsetSurface)
+                            .border(0.5.dp, AdminPalette.BorderHairline, RoundedCornerShape(10.dp))
+                            .padding(10.dp)
                     ) {
                         Text(
-                            text = "🔐 Security: Requests include your Firebase ID Token in the 'Authorization: Bearer' header. Only protapbarmon865@gmail.com can trigger dispatches.",
-                            color = Color.White.copy(alpha = 0.6f),
-                            fontSize = 11.sp
+                            text = "Security: Requests include your Firebase ID Token in the Authorization header. Only ${FirebaseManager.ADMIN_EMAIL} can trigger dispatches.",
+                            color = AdminPalette.TextSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
                         )
                     }
 
                     TextButton(
                         onClick = {
                             tempEndpointInput = AdminNotificationManager.DEFAULT_CLOUD_FUNCTION_URL
-                        }
+                        },
+                        contentPadding = PaddingValues(0.dp)
                     ) {
-                        Text("Reset to Default URL", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                        Text("Reset to Default URL", color = AdminPalette.AccentPrimary, fontSize = 12.sp)
                     }
                 }
             },
@@ -872,14 +841,18 @@ fun AdminNotificationScreen(
                         }
                         showEndpointConfigDialog = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentSuccess,
+                        contentColor = Color.Black
+                    )
                 ) {
-                    Text("Save", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("Save", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showEndpointConfigDialog = false }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
@@ -889,9 +862,17 @@ fun AdminNotificationScreen(
     if (showClearHistoryDialog) {
         AlertDialog(
             onDismissRequest = { showClearHistoryDialog = false },
-            containerColor = Color(0xFF13172B),
-            title = { Text("Clear Dispatch History?", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
-            text = { Text("This removes all saved push notification dispatch records from local history.", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp) },
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("Clear Dispatch History?", color = AdminPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.5.sp) },
+            text = {
+                Text(
+                    "This removes all saved push notification dispatch records from local history.",
+                    color = AdminPalette.TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
@@ -900,14 +881,18 @@ fun AdminNotificationScreen(
                         showClearHistoryDialog = false
                         Toast.makeText(context, "History cleared", Toast.LENGTH_SHORT).show()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentDangerSolid,
+                        contentColor = Color.White
+                    )
                 ) {
-                    Text("Clear All", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("Clear All", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearHistoryDialog = false }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
@@ -920,7 +905,12 @@ fun AdminNotificationScreen(
 @Composable
 fun AdminNotificationsScreen(
     viewModel: MusicViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bottomPadding: Dp = 110.dp
 ) {
-    AdminNotificationScreen(viewModel = viewModel, modifier = modifier)
+    AdminNotificationScreen(
+        viewModel = viewModel,
+        modifier = modifier,
+        bottomPadding = bottomPadding
+    )
 }

@@ -1,5 +1,6 @@
 package com.example.firebase
 
+import android.app.Activity
 import android.content.Context
 import android.util.Log
 import com.example.BuildConfig
@@ -14,6 +15,7 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.messaging.FirebaseMessaging
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -509,7 +511,7 @@ object FirebaseManager {
         } catch (_: Throwable) {}
     }
 
-    private fun parseAuthException(e: Throwable): String {
+    fun parseAuthException(e: Throwable): String {
         val msg = e.message ?: return "An unexpected error occurred. Please try again."
         return when {
             msg.contains("account-exists-with-different-credential", ignoreCase = true) ||
@@ -534,6 +536,16 @@ object FirebaseManager {
                 "This account has been disabled. Please contact support."
             msg.contains("too many requests", ignoreCase = true) ->
                 "Too many attempts. Please wait a few moments and try again."
+            msg.contains("invalid-phone-number", ignoreCase = true) || msg.contains("ERROR_INVALID_PHONE_NUMBER", ignoreCase = true) ->
+                "Invalid phone number format. Please include your country code (e.g. +1...). "
+            msg.contains("quota-exceeded", ignoreCase = true) || msg.contains("ERROR_QUOTA_EXCEEDED", ignoreCase = true) ->
+                "SMS quota exceeded for this project. Please try again later."
+            msg.contains("invalid-verification-code", ignoreCase = true) || msg.contains("ERROR_INVALID_VERIFICATION_CODE", ignoreCase = true) ->
+                "Invalid verification code. Please check the 6-digit SMS code and try again."
+            msg.contains("session-expired", ignoreCase = true) || msg.contains("ERROR_SESSION_EXPIRED", ignoreCase = true) ->
+                "Verification code has expired. Please request a new code."
+            msg.contains("recaptcha", ignoreCase = true) || msg.contains("siteKey", ignoreCase = true) || msg.contains("missing-recaptcha-config", ignoreCase = true) ->
+                "Phone authentication reCAPTCHA is not configured in Firebase Console. Please configure reCAPTCHA Enterprise or use test phone numbers."
             msg.contains("API key not valid", ignoreCase = true) ->
                 "Firebase configuration error. Please check project settings."
             else -> msg

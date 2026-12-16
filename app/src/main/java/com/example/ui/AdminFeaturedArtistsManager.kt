@@ -1,18 +1,20 @@
 package com.example.ui
 
 import android.net.Uri
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -30,16 +32,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.OnlineArtist
+import com.example.data.Song
 
 @Composable
 fun AdminFeaturedArtistsManager(
     viewModel: MusicViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bottomPadding: Dp = 110.dp
 ) {
     val context = LocalContext.current
     val adminArtists by viewModel.adminArtists.collectAsState()
@@ -53,7 +58,6 @@ fun AdminFeaturedArtistsManager(
     var searchQuery by remember { mutableStateOf("") }
     var filterFeaturedOnly by remember { mutableStateOf(false) }
 
-    // Dialog states
     var showAddDialog by remember { mutableStateOf(false) }
     var artistToEdit by remember { mutableStateOf<OnlineArtist?>(null) }
     var artistToDelete by remember { mutableStateOf<OnlineArtist?>(null) }
@@ -102,7 +106,7 @@ fun AdminFeaturedArtistsManager(
             songsError = onlineLibraryError,
             viewModel = viewModel,
             onDismiss = { if (!isSavingArtist) showAddDialog = false },
-            onSave = { name, selectedPhotoUri, photoUrl, isFeatured, displayOrder, bio, selectedSongIds ->
+            onSave = { name, selectedPhotoUri, _, isFeatured, displayOrder, bio, selectedSongIds ->
                 isSavingArtist = true
                 viewModel.createArtist(
                     name = name,
@@ -176,14 +180,15 @@ fun AdminFeaturedArtistsManager(
         val target = artistToDelete!!
         AlertDialog(
             onDismissRequest = { if (!isDeletingArtist) artistToDelete = null },
-            containerColor = Color(0xFF13172B),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Text("Delete Artist Record?", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Text("Delete Artist Record?", color = AdminPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
             },
             text = {
                 Text(
-                    text = "Are you sure you want to delete '${target.name}' from the artists registry?\n\nNOTE: Existing songs belonging to this artist will NOT be deleted, but will no longer be linked to this artist ID.",
-                    color = Color.White.copy(alpha = 0.8f),
+                    text = "Are you sure you want to delete '${target.name}' from the artists registry?\n\nExisting songs belonging to this artist will NOT be deleted, but will no longer be linked to this artist profile.",
+                    color = AdminPalette.TextPrimary.copy(alpha = 0.85f),
                     fontSize = 13.5.sp,
                     lineHeight = 19.sp
                 )
@@ -192,21 +197,25 @@ fun AdminFeaturedArtistsManager(
                 Button(
                     onClick = {
                         isDeletingArtist = true
-                        viewModel.deleteArtist(target) { success, msg ->
+                        viewModel.deleteArtist(target) { _, msg ->
                             isDeletingArtist = false
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             artistToDelete = null
                         }
                     },
                     enabled = !isDeletingArtist,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentDangerSolid,
+                        contentColor = Color.White
+                    )
                 ) {
                     if (isDeletingArtist) {
                         CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Deleting...", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Deleting...", fontWeight = FontWeight.Bold)
                     } else {
-                        Text("Delete Artist", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Delete Artist", fontWeight = FontWeight.Bold)
                     }
                 }
             },
@@ -215,7 +224,7 @@ fun AdminFeaturedArtistsManager(
                     onClick = { if (!isDeletingArtist) artistToDelete = null },
                     enabled = !isDeletingArtist
                 ) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
@@ -226,94 +235,50 @@ fun AdminFeaturedArtistsManager(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // --- Top Action Bar ---
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column {
-                Text(
-                    text = "Featured Online Artists",
-                    color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Control Home screen carousel & ordering",
-                    color = Color(0xFF38BDF8),
-                    fontSize = 11.5.sp
-                )
+        AdminSectionHeader(
+            title = "Featured Online Artists",
+            subtitle = "Manage Home screen carousel & display order",
+            trailing = {
+                Button(
+                    onClick = { showAddDialog = true },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentPrimary,
+                        contentColor = Color.Black
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .heightIn(min = 38.dp)
+                        .testTag("add_artist_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Add Artist", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                }
             }
+        )
 
-            Button(
-                onClick = { showAddDialog = true },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8)),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.testTag("add_artist_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = null,
-                    tint = Color.Black,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Add Artist", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            }
-        }
-
-        // --- Search and Filters ---
+        // --- Search and Filter Controls ---
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search artists...", color = Color.White.copy(alpha = 0.4f), fontSize = 13.sp) },
-                leadingIcon = {
-                    Icon(imageVector = Icons.Default.Search, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(18.dp))
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(imageVector = Icons.Default.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.size(16.dp))
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedContainerColor = Color.White.copy(alpha = 0.05f),
-                    unfocusedContainerColor = Color.White.copy(alpha = 0.03f),
-                    focusedBorderColor = Color(0xFF38BDF8),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.12f)
-                ),
+            AdminSearchField(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "Search artists...",
                 modifier = Modifier.weight(1f)
             )
 
-            // Featured Filter Chip
-            FilterChip(
-                selected = filterFeaturedOnly,
-                onClick = { filterFeaturedOnly = !filterFeaturedOnly },
-                label = {
-                    Text(
-                        text = if (filterFeaturedOnly) "Featured" else "All",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = Color(0xFF38BDF8).copy(alpha = 0.2f),
-                    selectedLabelColor = Color(0xFF38BDF8),
-                    containerColor = Color.White.copy(alpha = 0.05f),
-                    labelColor = Color.White.copy(alpha = 0.7f)
-                ),
-                shape = RoundedCornerShape(10.dp)
+            AdminFilterPill(
+                label = if (filterFeaturedOnly) "Featured" else "All",
+                isSelected = filterFeaturedOnly,
+                onClick = { filterFeaturedOnly = !filterFeaturedOnly }
             )
         }
 
@@ -325,46 +290,23 @@ fun AdminFeaturedArtistsManager(
                     .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
-                CircularProgressIndicator(color = Color(0xFF38BDF8), modifier = Modifier.size(36.dp))
+                CircularProgressIndicator(color = AdminPalette.AccentPrimary, modifier = Modifier.size(34.dp))
             }
         } else if (filteredArtists.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .liquidGlass(cornerRadius = 16.dp, borderWidth = 0.75.dp, alpha = 0.05f)
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Default.Person,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.3f),
-                        modifier = Modifier.size(48.dp)
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = if (searchQuery.isNotBlank()) "No artists match '$searchQuery'" else "No artists found",
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Tap '+ Add Artist' to register and feature an artist on Home screen.",
-                        color = Color.White.copy(alpha = 0.4f),
-                        fontSize = 12.sp
-                    )
-                }
-            }
+            AdminEmptyStateCard(
+                icon = Icons.Default.Person,
+                title = if (searchQuery.isNotBlank()) "No Artists Match '$searchQuery'" else "No Artists Registered",
+                subtitle = "Tap 'Add Artist' above to create a profile and feature them on the Home screen.",
+                actionLabel = if (searchQuery.isBlank()) "Add First Artist" else null,
+                onAction = if (searchQuery.isBlank()) { { showAddDialog = true } } else null
+            )
         } else {
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 90.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = bottomPadding + 20.dp)
             ) {
                 itemsIndexed(filteredArtists, key = { _, artist -> artist.id }) { index, artist ->
                     ArtistRowItem(
@@ -408,170 +350,204 @@ private fun ArtistRowItem(
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .liquidGlass(cornerRadius = 16.dp, borderWidth = 0.75.dp, alpha = 0.08f)
-            .padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+            .liquidGlass(
+                cornerRadius = 16.dp,
+                borderWidth = 0.75.dp,
+                alpha = 0.07f,
+                refractBackdrop = false
+            )
+            .clickable { onEdit() }
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // --- Circular Photo ---
-        Box(
-            modifier = Modifier
-                .size(52.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF1E293B))
-                .border(
-                    width = 1.dp,
-                    color = if (artist.isFeatured) Color(0xFF38BDF8).copy(alpha = 0.6f) else Color.White.copy(alpha = 0.15f),
-                    shape = CircleShape
-                ),
-            contentAlignment = Alignment.Center
+        // --- Tier 1: Avatar, Name, Badges & Feature Star ---
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (!artist.imageUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(artist.imageUrl)
-                        .crossfade(true)
-                        .build(),
-                    contentDescription = artist.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(AdminPalette.InsetSurface)
+                    .border(
+                        width = 1.dp,
+                        color = if (artist.isFeatured) AdminPalette.AccentPrimary.copy(alpha = 0.55f) else AdminPalette.BorderHairline,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!artist.imageUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(artist.imageUrl)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = artist.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = null,
+                        tint = AdminPalette.TextTertiary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = artist.name,
+                    color = AdminPalette.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-            } else {
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AdminStatusPill(
+                        label = if (artist.isFeatured) "FEATURED" else "HIDDEN",
+                        color = if (artist.isFeatured) AdminPalette.AccentSuccess else AdminPalette.TextSecondary
+                    )
+                    AdminStatusPill(
+                        label = "#${artist.displayOrder + 1}",
+                        color = AdminPalette.AccentPrimary
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onToggleFeatured,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (artist.isFeatured) AdminPalette.AccentWarningSoft else AdminPalette.SubtleSurface
+                    )
+                    .border(
+                        0.75.dp,
+                        if (artist.isFeatured) AdminPalette.AccentWarning.copy(alpha = 0.35f) else AdminPalette.BorderHairline,
+                        CircleShape
+                    )
+            ) {
                 Icon(
-                    imageVector = Icons.Default.Person,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.6f),
-                    modifier = Modifier.size(26.dp)
+                    imageVector = if (artist.isFeatured) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = if (artist.isFeatured) "Remove from Featured" else "Add to Featured",
+                    tint = if (artist.isFeatured) AdminPalette.AccentWarning else AdminPalette.TextSecondary,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
 
-        // --- Name & Badges ---
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+        HorizontalDivider(color = AdminPalette.BorderHairline, thickness = 0.5.dp)
+
+        // --- Tier 2: Reorder & Management Actions ---
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = artist.name,
-                color = Color.White,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    onClick = onMoveUp,
+                    enabled = canMoveUp,
+                    shape = RoundedCornerShape(9.dp),
+                    color = AdminPalette.SubtleSurface,
+                    border = BorderStroke(0.5.dp, AdminPalette.BorderHairline),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "Move Up",
+                            tint = if (canMoveUp) AdminPalette.AccentPrimary else AdminPalette.TextTertiary.copy(alpha = 0.35f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                Surface(
+                    onClick = onMoveDown,
+                    enabled = canMoveDown,
+                    shape = RoundedCornerShape(9.dp),
+                    color = AdminPalette.SubtleSurface,
+                    border = BorderStroke(0.5.dp, AdminPalette.BorderHairline),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Move Down",
+                            tint = if (canMoveDown) AdminPalette.AccentPrimary else AdminPalette.TextTertiary.copy(alpha = 0.35f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+            }
 
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // Status Badge
                 Surface(
-                    color = if (artist.isFeatured) Color(0xFF10B981).copy(alpha = 0.18f) else Color.White.copy(alpha = 0.08f),
-                    shape = RoundedCornerShape(6.dp)
+                    onClick = onEdit,
+                    shape = RoundedCornerShape(9.dp),
+                    color = AdminPalette.SubtleSurface,
+                    border = BorderStroke(0.5.dp, AdminPalette.BorderHairline),
+                    modifier = Modifier.height(34.dp)
                 ) {
-                    Text(
-                        text = if (artist.isFeatured) "FEATURED" else "HIDDEN",
-                        color = if (artist.isFeatured) Color(0xFF34D399) else Color.White.copy(alpha = 0.5f),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Edit Artist",
+                            tint = AdminPalette.TextPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Edit & Songs",
+                            color = AdminPalette.TextPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
 
-                // Order Badge
                 Surface(
-                    color = Color(0xFF38BDF8).copy(alpha = 0.15f),
-                    shape = RoundedCornerShape(6.dp)
+                    onClick = onDelete,
+                    shape = RoundedCornerShape(9.dp),
+                    color = AdminPalette.AccentDangerSoft,
+                    border = BorderStroke(0.5.dp, AdminPalette.AccentDanger.copy(alpha = 0.25f)),
+                    modifier = Modifier.size(34.dp)
                 ) {
-                    Text(
-                        text = "#${artist.displayOrder + 1}",
-                        color = Color(0xFF38BDF8),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete Artist",
+                            tint = AdminPalette.AccentDanger,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
-        }
-
-        // --- Reorder Up/Down Controls ---
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(
-                onClick = onMoveUp,
-                enabled = canMoveUp,
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.KeyboardArrowUp,
-                    contentDescription = "Move Up",
-                    tint = if (canMoveUp) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.2f),
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-            IconButton(
-                onClick = onMoveDown,
-                enabled = canMoveDown,
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.KeyboardArrowDown,
-                    contentDescription = "Move Down",
-                    tint = if (canMoveDown) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.2f),
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
-
-        // --- Action Buttons ---
-        // Quick Toggle Featured button
-        IconButton(
-            onClick = onToggleFeatured,
-            modifier = Modifier
-                .size(32.dp)
-                .background(
-                    if (artist.isFeatured) Color(0xFF10B981).copy(alpha = 0.15f) else Color.White.copy(alpha = 0.05f),
-                    CircleShape
-                )
-        ) {
-            Icon(
-                imageVector = if (artist.isFeatured) Icons.Default.Star else Icons.Default.StarBorder,
-                contentDescription = if (artist.isFeatured) "Remove from Featured" else "Add to Featured",
-                tint = if (artist.isFeatured) Color(0xFFFBBF24) else Color.White.copy(alpha = 0.4f),
-                modifier = Modifier.size(17.dp)
-            )
-        }
-
-        // Edit button
-        IconButton(
-            onClick = onEdit,
-            modifier = Modifier
-                .size(32.dp)
-                .background(Color.White.copy(alpha = 0.08f), CircleShape)
-        ) {
-            Icon(
-                imageVector = Icons.Default.Edit,
-                contentDescription = "Edit Artist",
-                tint = Color.White,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-
-        // Delete button
-        IconButton(
-            onClick = onDelete,
-            modifier = Modifier
-                .size(32.dp)
-                .background(Color(0xFFEF4444).copy(alpha = 0.12f), CircleShape)
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.DeleteOutline,
-                contentDescription = "Delete Artist",
-                tint = Color(0xFFF87171),
-                modifier = Modifier.size(16.dp)
-            )
         }
     }
 }
@@ -586,7 +562,7 @@ private fun ArtistEditorDialog(
     initialDisplayOrder: Int,
     initialBio: String = "",
     isSaving: Boolean,
-    allAdminSongs: List<com.example.data.Song>,
+    allAdminSongs: List<Song>,
     isLoadingSongs: Boolean,
     songsError: String?,
     viewModel: MusicViewModel,
@@ -594,7 +570,6 @@ private fun ArtistEditorDialog(
     onDelete: (() -> Unit)? = null,
     onSave: (name: String, selectedPhotoUri: Uri?, photoUrl: String, isFeatured: Boolean, displayOrder: Int, bio: String, selectedSongIds: List<String>) -> Unit
 ) {
-    val context = LocalContext.current
     var name by remember { mutableStateOf(initialName) }
     var photoUrl by remember { mutableStateOf(initialPhotoUrl) }
     var selectedPhotoUri by remember { mutableStateOf<Uri?>(null) }
@@ -603,7 +578,6 @@ private fun ArtistEditorDialog(
     var displayOrderText by remember { mutableStateOf(initialDisplayOrder.toString()) }
     var nameError by remember { mutableStateOf(false) }
 
-    // Song Selection State: only songs linked to this artist's valid UUID
     var showSongSelector by remember { mutableStateOf(false) }
     var hasUserModifiedSelection by remember(artistId) { mutableStateOf(false) }
     var selectedSongIds by remember(artistId) {
@@ -615,7 +589,6 @@ private fun ArtistEditorDialog(
         mutableStateOf(initialAssigned)
     }
 
-    // Authoritative initial load from Supabase database for Edit mode (Requirement 12)
     LaunchedEffect(artistId) {
         if (!artistId.isNullOrBlank() && viewModel.onlineRepository.isValidUuid(artistId)) {
             val dbRes = viewModel.onlineRepository.fetchSongIdsByArtistId(artistId)
@@ -623,9 +596,9 @@ private fun ArtistEditorDialog(
                 val dbIds = dbRes.getOrNull()?.toSet() ?: emptySet()
                 if (!hasUserModifiedSelection) {
                     selectedSongIds = dbIds
-                    android.util.Log.i("ArtistSongAssignment", "EDIT SCREEN INITIAL STATE: Loaded ${dbIds.size} songs from DB for artist '$artistId': $dbIds")
+                    Log.i("ArtistSongAssignment", "EDIT SCREEN INITIAL STATE: Loaded ${dbIds.size} songs from DB for artist '$artistId': $dbIds")
                 } else {
-                    android.util.Log.i("ArtistSongAssignment", "EDIT SCREEN INITIAL STATE: Selection already modified by user, preserving: $selectedSongIds")
+                    Log.i("ArtistSongAssignment", "EDIT SCREEN INITIAL STATE: Selection already modified by user, preserving: $selectedSongIds")
                 }
             }
             viewModel.loadAdminSongs()
@@ -650,9 +623,10 @@ private fun ArtistEditorDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isSaving) onDismiss() },
-        containerColor = Color(0xFF13172B),
+        containerColor = AdminPalette.DialogSurface,
+        shape = RoundedCornerShape(22.dp),
         title = {
-            Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Text(title, color = AdminPalette.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
         },
         text = {
             Column(
@@ -661,7 +635,6 @@ private fun ArtistEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // --- Photo Avatar & Upload Action ---
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -671,8 +644,8 @@ private fun ArtistEditorDialog(
                         modifier = Modifier
                             .size(68.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF1E293B))
-                            .border(1.5.dp, Color(0xFF38BDF8), CircleShape)
+                            .background(AdminPalette.InsetSurface)
+                            .border(1.25.dp, AdminPalette.AccentPrimary.copy(alpha = 0.7f), CircleShape)
                             .clickable { photoPicker.launch("image/*") },
                         contentAlignment = Alignment.Center
                     ) {
@@ -691,23 +664,27 @@ private fun ArtistEditorDialog(
                             Icon(
                                 imageVector = Icons.Default.AddAPhoto,
                                 contentDescription = "Upload Photo",
-                                tint = Color(0xFF38BDF8),
-                                modifier = Modifier.size(28.dp)
+                                tint = AdminPalette.AccentPrimary,
+                                modifier = Modifier.size(26.dp)
                             )
                         }
                     }
 
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Button(
                             onClick = { photoPicker.launch("image/*") },
                             enabled = !isSaving,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.1f)),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AdminPalette.SubtleSurface,
+                                contentColor = AdminPalette.TextPrimary
+                            ),
+                            border = BorderStroke(0.75.dp, AdminPalette.BorderMedium),
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Icon(imageVector = Icons.Default.CloudUpload, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(16.dp))
+                            Icon(imageVector = Icons.Default.CloudUpload, contentDescription = null, tint = AdminPalette.AccentPrimary, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (selectedPhotoUri != null || photoUrl.isNotBlank()) "Change Photo" else "Select Photo", color = Color.White, fontSize = 12.5.sp)
+                            Text(if (selectedPhotoUri != null || photoUrl.isNotBlank()) "Change Photo" else "Select Photo", fontSize = 12.5.sp)
                         }
                         if (selectedPhotoUri != null || photoUrl.isNotBlank()) {
                             TextButton(
@@ -717,13 +694,12 @@ private fun ArtistEditorDialog(
                                 },
                                 contentPadding = PaddingValues(0.dp)
                             ) {
-                                Text("Remove Photo", color = Color(0xFFF87171), fontSize = 11.5.sp)
+                                Text("Remove Photo", color = AdminPalette.AccentDanger, fontSize = 11.5.sp)
                             }
                         }
                     }
                 }
 
-                // --- Artist Name ---
                 OutlinedTextField(
                     value = name,
                     onValueChange = {
@@ -732,100 +708,97 @@ private fun ArtistEditorDialog(
                     },
                     label = { Text("Artist Name *") },
                     isError = nameError,
-                    supportingText = if (nameError) { { Text("Artist name cannot be empty", color = Color(0xFFF87171)) } } else null,
+                    supportingText = if (nameError) {
+                        { Text("Artist name cannot be empty", color = AdminPalette.AccentDanger) }
+                    } else null,
                     singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = adminOutlinedFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // --- Direct Photo URL ---
                 OutlinedTextField(
                     value = photoUrl,
                     onValueChange = { photoUrl = it },
                     label = { Text("Photo URL (or selected above)") },
                     singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = adminOutlinedFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // --- Artist Bio ---
                 OutlinedTextField(
                     value = bio,
                     onValueChange = { bio = it },
                     label = { Text("Artist Bio (Optional)") },
                     maxLines = 3,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = adminOutlinedFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // --- Featured Toggle ---
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp),
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AdminPalette.SubtleSurface)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Featured on Home Screen", color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                        Text("Show in 'Featured Online Artists' carousel", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                        Text("Featured on Home Screen", color = AdminPalette.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                        Text("Show in 'Featured Online Artists' carousel", color = AdminPalette.TextSecondary, fontSize = 11.sp)
                     }
                     Switch(
                         checked = isFeatured,
                         onCheckedChange = { isFeatured = it },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFF10B981),
-                            checkedTrackColor = Color(0xFF10B981).copy(alpha = 0.4f)
+                            checkedThumbColor = AdminPalette.AccentSuccess,
+                            checkedTrackColor = AdminPalette.AccentSuccessSoft
                         )
                     )
                 }
 
-                // --- Display Order ---
                 OutlinedTextField(
                     value = displayOrderText,
                     onValueChange = { displayOrderText = it.filter { ch -> ch.isDigit() } },
                     label = { Text("Display Order (0 = first)") },
                     singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = adminOutlinedFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // --- Artist Songs ---
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.White.copy(alpha = 0.05f), RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(AdminPalette.SubtleSurface)
+                        .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(14.dp))
                         .padding(12.dp)
                 ) {
-                    Text("Artist Songs", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("Artist Songs", color = AdminPalette.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(modifier = Modifier.height(2.dp))
-                    Text("Choose which online songs belong to this artist", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    
+                    Text("Choose which online songs belong to this artist", color = AdminPalette.TextSecondary, fontSize = 11.5.sp)
+                    Spacer(modifier = Modifier.height(10.dp))
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("${selectedSongIds.size} songs assigned", color = Color(0xFF38BDF8), fontSize = 13.sp)
+                        Text("${selectedSongIds.size} songs assigned", color = AdminPalette.AccentPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         Button(
                             onClick = { showSongSelector = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.15f)),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AdminPalette.AccentPrimarySoft,
+                                contentColor = AdminPalette.AccentPrimary
+                            ),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text("Manage Songs", color = Color.White, fontSize = 12.sp)
+                            Text("Manage Songs", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -840,20 +813,24 @@ private fun ArtistEditorDialog(
                     }
                     val order = displayOrderText.toIntOrNull() ?: 0
                     val currentSongList = selectedSongIds.toList()
-                    android.util.Log.i("ArtistSongAssignment", "SAVE BUTTON CLICKED: artist.id = '${artistId ?: "NEW"}', artist.name = '${name.trim()}'")
-                    android.util.Log.i("ArtistSongAssignment", "SELECTED SONG COUNT = ${currentSongList.size}")
-                    android.util.Log.i("ArtistSongAssignment", "SELECTED SONG IDS = $currentSongList")
+                    Log.i("ArtistSongAssignment", "SAVE BUTTON CLICKED: artist.id = '${artistId ?: "NEW"}', artist.name = '${name.trim()}'")
+                    Log.i("ArtistSongAssignment", "SELECTED SONG COUNT = ${currentSongList.size}")
+                    Log.i("ArtistSongAssignment", "SELECTED SONG IDS = $currentSongList")
                     onSave(name.trim(), selectedPhotoUri, photoUrl.trim(), isFeatured, order, bio.trim(), currentSongList)
                 },
                 enabled = !isSaving,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8))
+                shape = RoundedCornerShape(11.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AdminPalette.AccentPrimary,
+                    contentColor = Color.Black
+                )
             ) {
                 if (isSaving) {
                     CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Saving...", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Saving...", fontWeight = FontWeight.Bold)
                 } else {
-                    Text(if (artistId != null) "Save Changes" else "Add Artist", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text(if (artistId != null) "Save Changes" else "Add Artist", fontWeight = FontWeight.Bold)
                 }
             }
         },
@@ -864,7 +841,7 @@ private fun ArtistEditorDialog(
                         onClick = onDelete,
                         enabled = !isSaving
                     ) {
-                        Text("Delete", color = Color(0xFFEF4444), fontWeight = FontWeight.SemiBold)
+                        Text("Delete", color = AdminPalette.AccentDanger, fontWeight = FontWeight.SemiBold)
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -872,7 +849,7 @@ private fun ArtistEditorDialog(
                     onClick = onDismiss,
                     enabled = !isSaving
                 ) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         }
@@ -881,44 +858,28 @@ private fun ArtistEditorDialog(
     // --- Nested Song Selector Dialog ---
     if (showSongSelector) {
         var songSearchQuery by remember { mutableStateOf("") }
-        // Filter options: "All Songs", "Assigned", "Unassigned"
         var songFilter by remember { mutableStateOf("All Songs") }
 
         AlertDialog(
             onDismissRequest = { showSongSelector = false },
-            containerColor = Color(0xFF1E293B),
-            modifier = Modifier.fillMaxHeight(0.85f).fillMaxWidth(0.95f),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier
+                .fillMaxHeight(0.85f)
+                .fillMaxWidth(0.95f),
             title = {
-                Text("Manage Artist Songs", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Manage Artist Songs", color = AdminPalette.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             },
             text = {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Search
-                    OutlinedTextField(
-                        value = songSearchQuery,
-                        onValueChange = { songSearchQuery = it },
-                        placeholder = { Text("Search songs...", color = Color.White.copy(alpha = 0.5f)) },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", tint = Color.White.copy(alpha = 0.6f)) },
-                        trailingIcon = {
-                            if (songSearchQuery.isNotEmpty()) {
-                                IconButton(onClick = { songSearchQuery = "" }) {
-                                    Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF38BDF8),
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                            cursorColor = Color(0xFF38BDF8)
-                        ),
+                    AdminSearchField(
+                        query = songSearchQuery,
+                        onQueryChange = { songSearchQuery = it },
+                        placeholder = "Search songs...",
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    
-                    // Filters
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -926,21 +887,11 @@ private fun ArtistEditorDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         listOf("All Songs", "Assigned", "Unassigned").forEach { opt ->
-                            val selected = songFilter == opt
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(if (selected) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.1f))
-                                    .clickable { songFilter = opt }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = opt,
-                                    color = if (selected) Color.Black else Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
+                            AdminFilterPill(
+                                label = opt,
+                                isSelected = songFilter == opt,
+                                onClick = { songFilter = opt }
+                            )
                         }
                     }
                     Spacer(modifier = Modifier.height(10.dp))
@@ -972,16 +923,12 @@ private fun ArtistEditorDialog(
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 CircularProgressIndicator(
-                                    color = Color(0xFF38BDF8),
+                                    color = AdminPalette.AccentPrimary,
                                     modifier = Modifier.size(28.dp),
                                     strokeWidth = 2.5.dp
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    "Loading songs...",
-                                    color = Color.White.copy(alpha = 0.7f),
-                                    fontSize = 13.sp
-                                )
+                                Text("Loading songs...", color = AdminPalette.TextSecondary, fontSize = 13.sp)
                             }
                         }
                     } else if (songsError != null && allAdminSongs.isEmpty()) {
@@ -992,21 +939,21 @@ private fun ArtistEditorDialog(
                             contentAlignment = Alignment.Center
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    "Unable to load songs",
-                                    color = Color(0xFFF87171),
-                                    fontSize = 13.5.sp
-                                )
+                                Text("Unable to load songs", color = AdminPalette.AccentDanger, fontSize = 13.5.sp)
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Button(
                                     onClick = {
                                         viewModel.loadAdminSongs()
                                         viewModel.loadAllOnlinePublishedSongs(force = true)
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AdminPalette.AccentPrimary,
+                                        contentColor = Color.Black
+                                    ),
                                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
                                 ) {
-                                    Text("Retry", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("Retry", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -1024,11 +971,7 @@ private fun ArtistEditorDialog(
                                 songFilter == "Unassigned" -> "No unassigned songs found"
                                 else -> "No online songs found"
                             }
-                            Text(
-                                emptyMsg,
-                                color = Color.White.copy(alpha = 0.5f),
-                                fontSize = 13.sp
-                            )
+                            Text(emptyMsg, color = AdminPalette.TextSecondary, fontSize = 13.sp)
                         }
                     } else {
                         LazyColumn(
@@ -1042,21 +985,25 @@ private fun ArtistEditorDialog(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (isSelected) Color(0xFF38BDF8).copy(alpha = 0.15f) else Color.White.copy(alpha = 0.03f))
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isSelected) AdminPalette.AccentPrimarySoft else AdminPalette.SubtleSurface)
+                                        .border(
+                                            0.5.dp,
+                                            if (isSelected) AdminPalette.AccentPrimary.copy(alpha = 0.45f) else AdminPalette.BorderHairline,
+                                            RoundedCornerShape(10.dp)
+                                        )
                                         .clickable {
                                             val newSet = selectedSongIds.toMutableSet()
                                             if (isSelected) newSet.remove(song.id) else newSet.add(song.id)
                                             selectedSongIds = newSet
                                             hasUserModifiedSelection = true
-                                            android.util.Log.i("ArtistSongAssignment", "SONG SELECTION TOGGLE: song.id = '${song.id}', title = '${song.title}', checked = ${!isSelected}")
-                                            android.util.Log.i("ArtistSongAssignment", "SELECTED SONG COUNT = ${newSet.size}")
-                                            android.util.Log.i("ArtistSongAssignment", "SELECTED SONG IDS = ${newSet.toList()}")
+                                            Log.i("ArtistSongAssignment", "SONG SELECTION TOGGLE: song.id = '${song.id}', title = '${song.title}', checked = ${!isSelected}")
+                                            Log.i("ArtistSongAssignment", "SELECTED SONG COUNT = ${newSet.size}")
+                                            Log.i("ArtistSongAssignment", "SELECTED SONG IDS = ${newSet.toList()}")
                                         }
                                         .padding(horizontal = 8.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    // [Checkbox]
                                     Checkbox(
                                         checked = isSelected,
                                         onCheckedChange = { checked ->
@@ -1064,25 +1011,24 @@ private fun ArtistEditorDialog(
                                             if (checked) newSet.add(song.id) else newSet.remove(song.id)
                                             selectedSongIds = newSet
                                             hasUserModifiedSelection = true
-                                            android.util.Log.i("ArtistSongAssignment", "SONG SELECTION TOGGLE: song.id = '${song.id}', title = '${song.title}', checked = $checked")
-                                            android.util.Log.i("ArtistSongAssignment", "SELECTED SONG COUNT = ${newSet.size}")
-                                            android.util.Log.i("ArtistSongAssignment", "SELECTED SONG IDS = ${newSet.toList()}")
+                                            Log.i("ArtistSongAssignment", "SONG SELECTION TOGGLE: song.id = '${song.id}', title = '${song.title}', checked = $checked")
+                                            Log.i("ArtistSongAssignment", "SELECTED SONG COUNT = ${newSet.size}")
+                                            Log.i("ArtistSongAssignment", "SELECTED SONG IDS = ${newSet.toList()}")
                                         },
                                         colors = CheckboxDefaults.colors(
-                                            checkedColor = Color(0xFF38BDF8),
-                                            uncheckedColor = Color.White.copy(alpha = 0.5f),
+                                            checkedColor = AdminPalette.AccentPrimary,
+                                            uncheckedColor = AdminPalette.TextTertiary,
                                             checkmarkColor = Color.Black
                                         )
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
 
-                                    // [Cover]
                                     val coverUrl = song.coverUrl
                                     Box(
                                         modifier = Modifier
                                             .size(40.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(Color(0xFF334155)),
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(AdminPalette.InsetSurface),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (!coverUrl.isNullOrBlank()) {
@@ -1096,27 +1042,26 @@ private fun ArtistEditorDialog(
                                             Icon(
                                                 imageVector = Icons.Default.MusicNote,
                                                 contentDescription = null,
-                                                tint = Color.White.copy(alpha = 0.4f),
-                                                modifier = Modifier.size(20.dp)
+                                                tint = AdminPalette.TextTertiary,
+                                                modifier = Modifier.size(18.dp)
                                             )
                                         }
                                     }
                                     Spacer(modifier = Modifier.width(10.dp))
 
-                                    // [Song Title] & [Artist Name]
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = song.title,
-                                            color = Color.White,
-                                            fontSize = 14.sp,
+                                            color = AdminPalette.TextPrimary,
+                                            fontSize = 13.5.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
                                             text = song.artist.ifBlank { "Unknown Artist" },
-                                            color = Color.White.copy(alpha = 0.6f),
-                                            fontSize = 12.sp,
+                                            color = AdminPalette.TextSecondary,
+                                            fontSize = 11.5.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1130,9 +1075,13 @@ private fun ArtistEditorDialog(
             confirmButton = {
                 Button(
                     onClick = { showSongSelector = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8))
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentPrimary,
+                        contentColor = Color.Black
+                    )
                 ) {
-                    Text("Done", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Done", fontWeight = FontWeight.Bold)
                 }
             }
         )

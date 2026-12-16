@@ -4,13 +4,18 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -19,16 +24,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.AdminMediaHelper
+import com.example.data.AudioSourceResolver
 import com.example.data.Song
+import com.example.util.LrcParser
+import java.util.Locale
 
 @Composable
 fun AdminSongManager(
@@ -37,11 +50,13 @@ fun AdminSongManager(
     isLoading: Boolean,
     onSongSelected: () -> Unit,
     onSwitchToUploadTab: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bottomPadding: Dp = 110.dp
 ) {
     val context = LocalContext.current
     val adminArtists by viewModel.adminArtists.collectAsState()
     var searchQuery by remember { mutableStateOf("") }
+    var statusFilter by remember { mutableStateOf("all") } // "all", "live", "draft"
     var songToEdit by remember { mutableStateOf<Song?>(null) }
     var songToEditCover by remember { mutableStateOf<Song?>(null) }
     var songToEditLyrics by remember { mutableStateOf<Song?>(null) }
@@ -58,20 +73,27 @@ fun AdminSongManager(
         viewModel.loadAdminArtists()
     }
 
-    val filteredSongs = remember(songs, searchQuery) {
-        if (searchQuery.isBlank()) songs
+    val liveCount = remember(songs) { songs.count { it.isPublished } }
+    val draftCount = remember(songs) { songs.count { !it.isPublished } }
+
+    val filteredSongs = remember(songs, searchQuery, statusFilter) {
+        val statusFiltered = when (statusFilter) {
+            "live" -> songs.filter { it.isPublished }
+            "draft" -> songs.filter { !it.isPublished }
+            else -> songs
+        }
+        if (searchQuery.isBlank()) statusFiltered
         else {
             val q = searchQuery.trim().lowercase()
-            songs.filter {
+            statusFiltered.filter {
                 it.title.lowercase().contains(q) ||
-                it.artist.lowercase().contains(q) ||
-                it.album.lowercase().contains(q) ||
-                it.genre.lowercase().contains(q)
+                    it.artist.lowercase().contains(q) ||
+                    it.album.lowercase().contains(q) ||
+                    it.genre.lowercase().contains(q)
             }
         }
     }
 
-    // Clear selection for IDs that no longer exist in current songs list
     LaunchedEffect(songs) {
         val currentIds = songs.map { it.id }.toSet()
         selectedSongIds = selectedSongIds.intersect(currentIds)
@@ -80,9 +102,9 @@ fun AdminSongManager(
     // --- Dedicated Post-Upload Song Cover Editor Dialog ---
     if (songToEditCover != null) {
         val song = songToEditCover!!
-        var newCoverUri by remember { mutableStateOf<Uri?>(null) }
-        var removeCover by remember { mutableStateOf(false) }
-        var isSaving by remember { mutableStateOf(false) }
+        var newCoverUri by remember(song.id) { mutableStateOf<Uri?>(null) }
+        var removeCover by remember(song.id) { mutableStateOf(false) }
+        var isSaving by remember(song.id) { mutableStateOf(false) }
 
         val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             if (uri != null) {
@@ -92,20 +114,26 @@ fun AdminSongManager(
         }
 
         val originalArtworkUrl = remember(song) {
-            val res = com.example.data.AudioSourceResolver.resolveArtworkUri(song) ?: song.artworkUri ?: song.coverUrl
+            val res = AudioSourceResolver.resolveArtworkUri(song) ?: song.artworkUri ?: song.coverUrl
             if (!res.isNullOrBlank() && !res.equals("null", ignoreCase = true)) {
-                com.example.data.AudioSourceResolver.sanitizeArtworkUrl(res)
+                AudioSourceResolver.sanitizeArtworkUrl(res)
             } else null
         }
 
         AlertDialog(
             onDismissRequest = { if (!isSaving) songToEditCover = null },
-            containerColor = Color(0xFF13172B),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Column {
-                    Text("Edit Song Cover", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text("${song.title} • ${song.artist}", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Edit Song Cover", color = AdminPalette.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "${song.title} · ${song.artist}",
+                        color = AdminPalette.TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             },
             text = {
@@ -114,13 +142,12 @@ fun AdminSongManager(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    // Visual Preview Box
                     Box(
                         modifier = Modifier
                             .size(160.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(16.dp))
+                            .background(AdminPalette.InsetSurface)
+                            .border(0.75.dp, AdminPalette.BorderMedium, RoundedCornerShape(16.dp))
                             .testTag("cover_artwork_preview_box"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -148,28 +175,27 @@ fun AdminSongManager(
                                     modifier = Modifier
                                         .size(52.dp)
                                         .clip(CircleShape)
-                                        .background(Color(0xFFC084FC).copy(alpha = 0.2f)),
+                                        .background(AdminPalette.AccentLavenderSoft),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = song.title.take(1).uppercase(),
-                                        color = Color(0xFFC084FC),
-                                        fontSize = 24.sp,
+                                        color = AdminPalette.AccentLavender,
+                                        fontSize = 22.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
                                     text = if (removeCover) "Cover Removed\n(Fallback used)" else "No Cover Attached",
-                                    color = Color.White.copy(alpha = 0.5f),
-                                    fontSize = 11.sp,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    color = AdminPalette.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    textAlign = TextAlign.Center
                                 )
                             }
                         }
                     }
 
-                    // Status Indicator
                     val statusText = when {
                         removeCover -> "Cover artwork will be removed on save"
                         newCoverUri != null -> "New image selected (preview above)"
@@ -177,14 +203,13 @@ fun AdminSongManager(
                         else -> "No cover currently assigned"
                     }
                     val statusColor = when {
-                        removeCover -> Color(0xFFEF4444)
-                        newCoverUri != null -> Color(0xFF10B981)
-                        !originalArtworkUrl.isNullOrBlank() -> Color(0xFF38BDF8)
-                        else -> Color.White.copy(alpha = 0.5f)
+                        removeCover -> AdminPalette.AccentDanger
+                        newCoverUri != null -> AdminPalette.AccentSuccess
+                        !originalArtworkUrl.isNullOrBlank() -> AdminPalette.AccentPrimary
+                        else -> AdminPalette.TextSecondary
                     }
                     Text(text = statusText, color = statusColor, fontSize = 12.sp, fontWeight = FontWeight.Medium)
 
-                    // Control Buttons
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -192,13 +217,23 @@ fun AdminSongManager(
                     ) {
                         Button(
                             onClick = { coverPicker.launch("image/*") },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC084FC)),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.weight(1f).height(38.dp).testTag("pick_cover_button")
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AdminPalette.AccentLavender,
+                                contentColor = Color.Black
+                            ),
+                            shape = RoundedCornerShape(11.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .testTag("pick_cover_button")
                         ) {
-                            Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (newCoverUri != null || !originalArtworkUrl.isNullOrBlank()) "Replace Image" else "Upload Cover", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (newCoverUri != null || !originalArtworkUrl.isNullOrBlank()) "Replace Image" else "Upload Cover",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
 
                         if (!removeCover && (!originalArtworkUrl.isNullOrBlank() || newCoverUri != null)) {
@@ -207,18 +242,20 @@ fun AdminSongManager(
                                     removeCover = true
                                     newCoverUri = null
                                 },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.height(38.dp).testTag("remove_cover_button"),
-                                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f))
+                                shape = RoundedCornerShape(11.dp),
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .testTag("remove_cover_button"),
+                                border = BorderStroke(0.75.dp, AdminPalette.AccentDanger.copy(alpha = 0.55f))
                             ) {
-                                Text("Remove", color = Color(0xFFEF4444), fontSize = 12.sp)
+                                Text("Remove", color = AdminPalette.AccentDanger, fontSize = 12.sp)
                             }
                         } else if (removeCover) {
                             TextButton(
                                 onClick = { removeCover = false },
-                                modifier = Modifier.height(38.dp)
+                                modifier = Modifier.height(40.dp)
                             ) {
-                                Text("Undo", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                                Text("Undo", color = AdminPalette.AccentPrimary, fontSize = 12.sp)
                             }
                         }
                     }
@@ -240,21 +277,25 @@ fun AdminSongManager(
                         }
                     },
                     enabled = hasChanges && !isSaving,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8)),
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentPrimary,
+                        contentColor = Color.Black
+                    ),
                     modifier = Modifier.testTag("save_cover_button")
                 ) {
                     if (isSaving) {
                         CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Saving...", color = Color.Black, fontSize = 12.sp)
+                        Text("Saving...", fontSize = 12.sp)
                     } else {
-                        Text("Save Cover", color = Color.Black, fontWeight = FontWeight.Bold)
+                        Text("Save Cover", fontWeight = FontWeight.Bold)
                     }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { if (!isSaving) songToEditCover = null }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
@@ -263,22 +304,22 @@ fun AdminSongManager(
     // --- Dedicated Post-Upload Song Lyrics Editor Dialog ---
     if (songToEditLyrics != null) {
         val song = songToEditLyrics!!
-        var lyricsText by remember { mutableStateOf("") }
-        var originalLoadedText by remember { mutableStateOf<String?>(null) }
-        var isLoadingLyrics by remember { mutableStateOf(true) }
-        var newLyricsUri by remember { mutableStateOf<Uri?>(null) }
-        var newLyricsFileName by remember { mutableStateOf<String?>(null) }
-        var removeLyrics by remember { mutableStateOf(false) }
-        var isSaving by remember { mutableStateOf(false) }
-        var selectedSubTab by remember { mutableIntStateOf(0) } // 0 = Editor, 1 = Synced Preview
+        var lyricsText by remember(song.id) { mutableStateOf("") }
+        var originalLoadedText by remember(song.id) { mutableStateOf<String?>(null) }
+        var isLoadingLyrics by remember(song.id) { mutableStateOf(true) }
+        var newLyricsUri by remember(song.id) { mutableStateOf<Uri?>(null) }
+        var newLyricsFileName by remember(song.id) { mutableStateOf<String?>(null) }
+        var removeLyrics by remember(song.id) { mutableStateOf(false) }
+        var isSaving by remember(song.id) { mutableStateOf(false) }
+        var selectedSubTab by remember(song.id) { mutableIntStateOf(0) }
 
         val lyricsPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             if (uri != null) {
                 newLyricsUri = uri
-                newLyricsFileName = com.example.data.AdminMediaHelper.getFileName(context, uri) ?: "lyrics.lrc"
+                newLyricsFileName = AdminMediaHelper.getFileName(context, uri) ?: "lyrics.lrc"
                 removeLyrics = false
                 try {
-                    val fullText = com.example.data.AdminMediaHelper.openStreamSafely(context, uri)?.bufferedReader()?.use { it.readText() }
+                    val fullText = AdminMediaHelper.openStreamSafely(context, uri)?.bufferedReader()?.use { it.readText() }
                     if (!fullText.isNullOrBlank()) {
                         lyricsText = fullText
                     }
@@ -286,7 +327,6 @@ fun AdminSongManager(
             }
         }
 
-        // Asynchronously load existing lyrics for the song
         LaunchedEffect(song) {
             isLoadingLyrics = true
             viewModel.fetchLyricsTextForEditor(song) { fetched ->
@@ -296,19 +336,22 @@ fun AdminSongManager(
             }
         }
 
-        // Live parse for synced preview
-        val parseResult = remember(lyricsText) {
-            com.example.util.LrcParser.parse(lyricsText)
-        }
+        val parseResult = remember(lyricsText) { LrcParser.parse(lyricsText) }
 
         AlertDialog(
             onDismissRequest = { if (!isSaving) songToEditLyrics = null },
-            containerColor = Color(0xFF13172B),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Column {
-                    Text("Edit Song Lyrics", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text("${song.title} • ${song.artist}", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Edit Song Lyrics", color = AdminPalette.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "${song.title} · ${song.artist}",
+                        color = AdminPalette.TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             },
             text = {
@@ -322,65 +365,43 @@ fun AdminSongManager(
                     if (isLoadingLyrics) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.padding(vertical = 12.dp)
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color(0xFFF59E0B), strokeWidth = 2.dp)
-                            Text("Loading current lyrics from storage...", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AdminPalette.AccentWarning, strokeWidth = 2.dp)
+                            Text("Loading current lyrics...", color = AdminPalette.TextSecondary, fontSize = 12.5.sp)
                         }
                     } else {
-                        // Lyrics status chips & view toggles
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            val badgeColor = when {
-                                removeLyrics -> Color(0xFFEF4444)
-                                parseResult.isSynced -> Color(0xFF10B981)
-                                lyricsText.isNotBlank() -> Color(0xFF38BDF8)
-                                else -> Color.White.copy(alpha = 0.5f)
-                            }
-                            val badgeText = when {
-                                removeLyrics -> "Lyrics will be removed"
-                                parseResult.isSynced -> "Synced LRC (${parseResult.lrcLines.size} lines)"
-                                lyricsText.isNotBlank() -> "Plain Text (${lyricsText.lines().size} lines)"
-                                else -> "No lyrics attached"
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(badgeColor.copy(alpha = 0.15f))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(badgeText, color = badgeColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
+                        val badgeColor = when {
+                            removeLyrics -> AdminPalette.AccentDanger
+                            parseResult.isSynced -> AdminPalette.AccentSuccess
+                            lyricsText.isNotBlank() -> AdminPalette.AccentPrimary
+                            else -> AdminPalette.TextSecondary
+                        }
+                        val badgeText = when {
+                            removeLyrics -> "Lyrics will be removed"
+                            parseResult.isSynced -> "Synced LRC (${parseResult.lrcLines.size} lines)"
+                            lyricsText.isNotBlank() -> "Plain Text (${lyricsText.lines().size} lines)"
+                            else -> "No lyrics attached"
+                        }
+                        AdminStatusPill(label = badgeText, color = badgeColor)
 
-                            // Sub-tabs: Edit vs Preview
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                FilterChip(
-                                    selected = selectedSubTab == 0,
-                                    onClick = { selectedSubTab = 0 },
-                                    label = { Text("Edit", fontSize = 11.sp) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = Color(0xFFF59E0B).copy(alpha = 0.2f),
-                                        selectedLabelColor = Color(0xFFF59E0B)
-                                    )
-                                )
-                                FilterChip(
-                                    selected = selectedSubTab == 1,
-                                    onClick = { selectedSubTab = 1 },
-                                    label = { Text("Preview (${parseResult.lrcLines.size})", fontSize = 11.sp) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = Color(0xFF10B981).copy(alpha = 0.2f),
-                                        selectedLabelColor = Color(0xFF10B981)
-                                    )
-                                )
-                            }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AdminFilterPill(
+                                label = "Editor",
+                                isSelected = selectedSubTab == 0,
+                                selectedColor = AdminPalette.AccentWarning,
+                                onClick = { selectedSubTab = 0 }
+                            )
+                            AdminFilterPill(
+                                label = "Preview (${parseResult.lrcLines.size})",
+                                isSelected = selectedSubTab == 1,
+                                selectedColor = AdminPalette.AccentSuccess,
+                                onClick = { selectedSubTab = 1 }
+                            )
                         }
 
                         if (selectedSubTab == 0) {
-                            // Editor view
                             OutlinedTextField(
                                 value = lyricsText,
                                 onValueChange = {
@@ -388,17 +409,16 @@ fun AdminSongManager(
                                     removeLyrics = false
                                 },
                                 label = { Text("Lyrics Content (Plain text or [mm:ss.xx] LRC)") },
-                                placeholder = { Text("[00:12.30]First line of synced lyrics...\n[00:16.50]Second line...") },
+                                placeholder = { Text("[00:12.30]First line...\n[00:16.50]Second line...") },
                                 minLines = 6,
                                 maxLines = 10,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
-                                ),
-                                modifier = Modifier.fillMaxWidth().testTag("lyrics_editor_field")
+                                shape = RoundedCornerShape(12.dp),
+                                colors = adminOutlinedFieldColors(AdminPalette.AccentWarning),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("lyrics_editor_field")
                             )
 
-                            // Quick actions
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -406,12 +426,16 @@ fun AdminSongManager(
                             ) {
                                 OutlinedButton(
                                     onClick = { lyricsPicker.launch("*/*") },
-                                    modifier = Modifier.height(34.dp).testTag("pick_lyrics_button"),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .testTag("pick_lyrics_button"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(0.75.dp, AdminPalette.BorderMedium),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                                 ) {
                                     Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Upload .lrc / .txt", fontSize = 11.5.sp)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Upload .lrc / .txt", fontSize = 11.5.sp, color = AdminPalette.TextPrimary)
                                 }
 
                                 if (!removeLyrics && (lyricsText.isNotBlank() || !originalLoadedText.isNullOrBlank())) {
@@ -421,9 +445,11 @@ fun AdminSongManager(
                                             lyricsText = ""
                                             newLyricsUri = null
                                         },
-                                        modifier = Modifier.height(34.dp).testTag("remove_lyrics_button")
+                                        modifier = Modifier
+                                            .height(36.dp)
+                                            .testTag("remove_lyrics_button")
                                     ) {
-                                        Text("Remove Lyrics", color = Color(0xFFEF4444), fontSize = 11.5.sp)
+                                        Text("Remove Lyrics", color = AdminPalette.AccentDanger, fontSize = 11.5.sp)
                                     }
                                 } else if (removeLyrics) {
                                     TextButton(
@@ -431,23 +457,23 @@ fun AdminSongManager(
                                             removeLyrics = false
                                             lyricsText = originalLoadedText ?: ""
                                         },
-                                        modifier = Modifier.height(34.dp)
+                                        modifier = Modifier.height(36.dp)
                                     ) {
-                                        Text("Undo", color = Color(0xFF38BDF8), fontSize = 11.5.sp)
+                                        Text("Undo", color = AdminPalette.AccentPrimary, fontSize = 11.5.sp)
                                     }
                                 }
                             }
                         } else {
-                            // Synced LRC preview view
                             if (parseResult.isSynced && parseResult.lrcLines.isNotEmpty()) {
-                                Text("Synchronized Lyrics Timeline:", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Synchronized Timeline", color = AdminPalette.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(max = 240.dp)
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(Color.Black.copy(alpha = 0.35f))
-                                        .padding(8.dp)
+                                        .background(AdminPalette.InsetSurface)
+                                        .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(12.dp))
+                                        .padding(10.dp)
                                         .verticalScroll(rememberScrollState()),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -460,35 +486,37 @@ fun AdminSongManager(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Text(
-                                                text = String.format("%02d:%02d.%02d", mins, secs, ms),
-                                                color = Color(0xFF10B981),
+                                                text = String.format(Locale.getDefault(), "%02d:%02d.%02d", mins, secs, ms),
+                                                color = AdminPalette.AccentSuccess,
                                                 fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
                                                 fontWeight = FontWeight.Bold
                                             )
                                             Text(
                                                 text = line.text,
-                                                color = Color.White,
-                                                fontSize = 11.5.sp,
+                                                color = AdminPalette.TextPrimary,
+                                                fontSize = 12.sp,
                                                 modifier = Modifier.weight(1f)
                                             )
                                         }
                                     }
                                 }
                             } else if (lyricsText.isNotBlank()) {
-                                Text("Plain Text Lyrics Preview:", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Plain Text Preview", color = AdminPalette.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(max = 240.dp)
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(Color.Black.copy(alpha = 0.35f))
-                                        .padding(10.dp)
+                                        .background(AdminPalette.InsetSurface)
+                                        .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(12.dp))
+                                        .padding(12.dp)
                                         .verticalScroll(rememberScrollState())
                                 ) {
-                                    Text(lyricsText, color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, lineHeight = 18.sp)
+                                    Text(lyricsText, color = AdminPalette.TextPrimary.copy(alpha = 0.88f), fontSize = 12.sp, lineHeight = 18.sp)
                                 }
                             } else {
-                                Text("No lyrics to preview.", color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
+                                Text("No lyrics to preview.", color = AdminPalette.TextTertiary, fontSize = 12.sp)
                             }
                         }
                     }
@@ -510,46 +538,49 @@ fun AdminSongManager(
                         }
                     },
                     enabled = hasChanges && !isSaving,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF59E0B)),
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentWarning,
+                        contentColor = Color.Black
+                    ),
                     modifier = Modifier.testTag("save_lyrics_button")
                 ) {
                     if (isSaving) {
                         CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Saving...", color = Color.Black, fontSize = 12.sp)
+                        Text("Saving...", fontSize = 12.sp)
                     } else {
-                        Text("Save Lyrics", color = Color.Black, fontWeight = FontWeight.Bold)
+                        Text("Save Lyrics", fontWeight = FontWeight.Bold)
                     }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { if (!isSaving) songToEditLyrics = null }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
     }
 
-    // Edit Song Media & Metadata Dialog
+    // --- Full Edit Song Media & Metadata Dialog ---
     if (songToEdit != null) {
         val editingSong = songToEdit!!
-        var editTitle by remember { mutableStateOf(editingSong.title) }
-        var editArtist by remember { mutableStateOf(editingSong.artist) }
-        var editArtistId by remember { mutableStateOf(editingSong.artistId) }
-        var showArtistDropdown by remember { mutableStateOf(false) }
-        var editAlbum by remember { mutableStateOf(editingSong.album) }
-        var editGenre by remember { mutableStateOf(editingSong.genre) }
-        var editDescription by remember { mutableStateOf(editingSong.description ?: "") }
-        var editPublished by remember { mutableStateOf(editingSong.isPublished) }
+        var editTitle by remember(editingSong.id) { mutableStateOf(editingSong.title) }
+        var editArtist by remember(editingSong.id) { mutableStateOf(editingSong.artist) }
+        var editArtistId by remember(editingSong.id) { mutableStateOf(editingSong.artistId) }
+        var showArtistDropdown by remember(editingSong.id) { mutableStateOf(false) }
+        var editAlbum by remember(editingSong.id) { mutableStateOf(editingSong.album) }
+        var editGenre by remember(editingSong.id) { mutableStateOf(editingSong.genre) }
+        var editDescription by remember(editingSong.id) { mutableStateOf(editingSong.description ?: "") }
+        var editPublished by remember(editingSong.id) { mutableStateOf(editingSong.isPublished) }
 
-        // Media management states
-        var newCoverUri by remember { mutableStateOf<Uri?>(null) }
-        var removeCover by remember { mutableStateOf(false) }
-        var newLyricsUri by remember { mutableStateOf<Uri?>(null) }
-        var newLyricsFileName by remember { mutableStateOf<String?>(null) }
-        var lyricsText by remember { mutableStateOf("") }
-        var removeLyrics by remember { mutableStateOf(false) }
-        var isSaving by remember { mutableStateOf(false) }
+        var newCoverUri by remember(editingSong.id) { mutableStateOf<Uri?>(null) }
+        var removeCover by remember(editingSong.id) { mutableStateOf(false) }
+        var newLyricsUri by remember(editingSong.id) { mutableStateOf<Uri?>(null) }
+        var newLyricsFileName by remember(editingSong.id) { mutableStateOf<String?>(null) }
+        var lyricsText by remember(editingSong.id) { mutableStateOf("") }
+        var removeLyrics by remember(editingSong.id) { mutableStateOf(false) }
+        var isSaving by remember(editingSong.id) { mutableStateOf(false) }
 
         val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             if (uri != null) {
@@ -561,15 +592,14 @@ fun AdminSongManager(
         val lyricsPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             if (uri != null) {
                 newLyricsUri = uri
-                newLyricsFileName = com.example.data.AdminMediaHelper.getFileName(context, uri) ?: "lyrics.lrc"
+                newLyricsFileName = AdminMediaHelper.getFileName(context, uri) ?: "lyrics.lrc"
                 removeLyrics = false
                 try {
-                    lyricsText = com.example.data.AdminMediaHelper.previewLyricsSnippet(context, uri) ?: ""
+                    lyricsText = AdminMediaHelper.previewLyricsSnippet(context, uri) ?: ""
                 } catch (_: Throwable) {}
             }
         }
 
-        // Find linked artist if available
         val linkedArtist = remember(editArtistId, editArtist, adminArtists) {
             adminArtists.find { it.id == editArtistId }
                 ?: adminArtists.find { it.name.equals(editArtist.trim(), ignoreCase = true) }
@@ -577,9 +607,10 @@ fun AdminSongManager(
 
         AlertDialog(
             onDismissRequest = { if (!isSaving) songToEdit = null },
-            containerColor = Color(0xFF13172B),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Text("Edit Song Media & Metadata", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Edit Track & Metadata", color = AdminPalette.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             },
             text = {
                 Column(
@@ -589,8 +620,7 @@ fun AdminSongManager(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // --- Cover Art Section ---
-                    Text("Cover Artwork", color = Color(0xFF38BDF8), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Cover Artwork", color = AdminPalette.AccentPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -600,16 +630,17 @@ fun AdminSongManager(
                             modifier = Modifier
                                 .size(64.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = 0.4f)),
+                                .background(AdminPalette.InsetSurface)
+                                .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(12.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             val displayCover = when {
                                 removeCover -> null
                                 newCoverUri != null -> newCoverUri
                                 else -> {
-                                    val url = com.example.data.AudioSourceResolver.resolveArtworkUri(editingSong) ?: editingSong.artworkUri ?: editingSong.coverUrl
+                                    val url = AudioSourceResolver.resolveArtworkUri(editingSong) ?: editingSong.artworkUri ?: editingSong.coverUrl
                                     if (!url.isNullOrBlank() && !url.equals("null", ignoreCase = true)) {
-                                        com.example.data.AudioSourceResolver.sanitizeArtworkUrl(url)
+                                        AudioSourceResolver.sanitizeArtworkUrl(url)
                                     } else null
                                 }
                             }
@@ -621,17 +652,23 @@ fun AdminSongManager(
                                     contentScale = ContentScale.Crop
                                 )
                             } else {
-                                Icon(Icons.Default.Image, contentDescription = null, tint = Color.White.copy(alpha = 0.4f), modifier = Modifier.size(24.dp))
+                                Icon(Icons.Default.Image, contentDescription = null, tint = AdminPalette.TextTertiary, modifier = Modifier.size(24.dp))
                             }
                         }
 
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             OutlinedButton(
                                 onClick = { coverPicker.launch("image/*") },
-                                modifier = Modifier.height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
+                                modifier = Modifier.height(36.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(0.75.dp, AdminPalette.BorderMedium),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                Text(if (newCoverUri != null || (!removeCover && !editingSong.coverUrl.isNullOrBlank())) "Replace Cover" else "Add Cover", fontSize = 11.5.sp)
+                                Text(
+                                    text = if (newCoverUri != null || (!removeCover && !editingSong.coverUrl.isNullOrBlank())) "Replace Cover" else "Add Cover",
+                                    fontSize = 12.sp,
+                                    color = AdminPalette.TextPrimary
+                                )
                             }
                             val hasExistingOrNewCover = (!removeCover && (newCoverUri != null || !editingSong.coverUrl.isNullOrBlank()))
                             if (hasExistingOrNewCover) {
@@ -641,36 +678,35 @@ fun AdminSongManager(
                                         newCoverUri = null
                                     },
                                     modifier = Modifier.height(28.dp),
-                                    contentPadding = PaddingValues(4.dp)
+                                    contentPadding = PaddingValues(0.dp)
                                 ) {
-                                    Text("Remove Cover", color = Color(0xFFEF4444), fontSize = 11.sp)
+                                    Text("Remove Cover", color = AdminPalette.AccentDanger, fontSize = 11.5.sp)
                                 }
                             } else if (removeCover) {
                                 TextButton(
                                     onClick = { removeCover = false },
                                     modifier = Modifier.height(28.dp),
-                                    contentPadding = PaddingValues(4.dp)
+                                    contentPadding = PaddingValues(0.dp)
                                 ) {
-                                    Text("Undo Remove", color = Color(0xFF38BDF8), fontSize = 11.sp)
+                                    Text("Undo Remove", color = AdminPalette.AccentPrimary, fontSize = 11.5.sp)
                                 }
                             }
                         }
                     }
 
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.1f), thickness = 1.dp)
+                    HorizontalDivider(color = AdminPalette.BorderHairline, thickness = 0.75.dp)
 
-                    // --- Lyrics Section ---
-                    Text("Song Lyrics (.lrc / Text)", color = Color(0xFF38BDF8), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Song Lyrics (.lrc / Text)", color = AdminPalette.AccentPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     val hasLyrics = !removeLyrics && (!editingSong.lyricsUrl.isNullOrBlank() || !editingSong.lyricsLrcUrl.isNullOrBlank() || newLyricsUri != null || lyricsText.isNotBlank())
                     Text(
                         text = when {
                             removeLyrics -> "Lyrics will be removed"
                             newLyricsUri != null -> "Selected file: $newLyricsFileName"
                             lyricsText.isNotBlank() -> "Pasted lyrics text ready"
-                            !editingSong.lyricsUrl.isNullOrBlank() -> "Current lyrics attached in Supabase"
+                            !editingSong.lyricsUrl.isNullOrBlank() -> "Current lyrics attached"
                             else -> "No lyrics attached"
                         },
-                        color = if (hasLyrics) Color(0xFF34D399) else Color.White.copy(alpha = 0.5f),
+                        color = if (hasLyrics) AdminPalette.AccentSuccess else AdminPalette.TextSecondary,
                         fontSize = 11.5.sp
                     )
 
@@ -679,10 +715,8 @@ fun AdminSongManager(
                         onValueChange = { lyricsText = it; removeLyrics = false },
                         label = { Text("Paste lyrics text or `.lrc` content") },
                         maxLines = 4,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = adminOutlinedFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -693,12 +727,14 @@ fun AdminSongManager(
                     ) {
                         OutlinedButton(
                             onClick = { lyricsPicker.launch("*/*") },
-                            modifier = Modifier.height(34.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
+                            modifier = Modifier.height(36.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.75.dp, AdminPalette.BorderMedium),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                         ) {
-                            Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Pick .lrc / .txt File", fontSize = 11.5.sp)
+                            Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(14.dp), tint = AdminPalette.TextPrimary)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Pick .lrc / .txt", fontSize = 11.5.sp, color = AdminPalette.TextPrimary)
                         }
                         if (hasLyrics) {
                             TextButton(
@@ -707,37 +743,34 @@ fun AdminSongManager(
                                     newLyricsUri = null
                                     lyricsText = ""
                                 },
-                                modifier = Modifier.height(34.dp)
+                                modifier = Modifier.height(36.dp)
                             ) {
-                                Text("Remove Lyrics", color = Color(0xFFEF4444), fontSize = 11.5.sp)
+                                Text("Remove", color = AdminPalette.AccentDanger, fontSize = 11.5.sp)
                             }
                         } else if (removeLyrics) {
                             TextButton(
                                 onClick = { removeLyrics = false },
-                                modifier = Modifier.height(34.dp)
+                                modifier = Modifier.height(36.dp)
                             ) {
-                                Text("Undo Remove", color = Color(0xFF38BDF8), fontSize = 11.5.sp)
+                                Text("Undo", color = AdminPalette.AccentPrimary, fontSize = 11.5.sp)
                             }
                         }
                     }
 
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.1f), thickness = 1.dp)
+                    HorizontalDivider(color = AdminPalette.BorderHairline, thickness = 0.75.dp)
 
-                    // --- Metadata Fields ---
-                    Text("Metadata", color = Color(0xFF38BDF8), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Metadata", color = AdminPalette.AccentPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
 
                     OutlinedTextField(
                         value = editTitle,
                         onValueChange = { editTitle = it },
                         label = { Text("Title") },
                         singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = adminOutlinedFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    // --- Artist Field with Dropdown / Linkage ---
+
                     Column(modifier = Modifier.fillMaxWidth()) {
                         OutlinedTextField(
                             value = editArtist,
@@ -752,29 +785,26 @@ fun AdminSongManager(
                                     Icon(
                                         imageVector = if (showArtistDropdown) Icons.Default.ArrowDropUp else Icons.Default.ArrowDropDown,
                                         contentDescription = "Select Artist",
-                                        tint = Color(0xFF38BDF8)
+                                        tint = AdminPalette.AccentPrimary
                                     )
                                 }
                             },
                             singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White
-                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = adminOutlinedFieldColors(),
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        // Dropdown of existing artists
                         DropdownMenu(
                             expanded = showArtistDropdown,
                             onDismissRequest = { showArtistDropdown = false },
                             modifier = Modifier
-                                .background(Color(0xFF1E293B))
+                                .background(AdminPalette.ElevatedSurface)
                                 .heightIn(max = 240.dp)
                         ) {
                             if (adminArtists.isEmpty()) {
                                 DropdownMenuItem(
-                                    text = { Text("No registered artists found", color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp) },
+                                    text = { Text("No registered artists found", color = AdminPalette.TextSecondary, fontSize = 12.sp) },
                                     onClick = { showArtistDropdown = false }
                                 )
                             } else {
@@ -786,9 +816,9 @@ fun AdminSongManager(
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 if (artist.isFeatured) {
-                                                    Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFBBF24), modifier = Modifier.size(14.dp))
+                                                    Icon(Icons.Default.Star, contentDescription = null, tint = AdminPalette.AccentWarning, modifier = Modifier.size(14.dp))
                                                 }
-                                                Text(artist.name, color = Color.White, fontSize = 13.sp)
+                                                Text(artist.name, color = AdminPalette.TextPrimary, fontSize = 13.sp)
                                             }
                                         },
                                         onClick = {
@@ -801,32 +831,30 @@ fun AdminSongManager(
                             }
                         }
 
-                        // Linkage indicator badge
                         if (linkedArtist != null) {
                             Text(
-                                text = "✓ Linked to Artist Profile (${linkedArtist.name})",
-                                color = Color(0xFF34D399),
+                                text = "Linked to Artist Profile (${linkedArtist.name})",
+                                color = AdminPalette.AccentSuccess,
                                 fontSize = 11.sp,
-                                modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
                             )
                         } else if (editArtist.isNotBlank()) {
                             Text(
-                                text = "Standard artist text. (Tap dropdown arrow to link to registered artist)",
-                                color = Color.White.copy(alpha = 0.5f),
+                                text = "Plain artist text · Tap dropdown arrow to link an artist profile",
+                                color = AdminPalette.TextTertiary,
                                 fontSize = 11.sp,
-                                modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
                             )
                         }
                     }
+
                     OutlinedTextField(
                         value = editAlbum,
                         onValueChange = { editAlbum = it },
                         label = { Text("Album") },
                         singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = adminOutlinedFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
@@ -834,10 +862,8 @@ fun AdminSongManager(
                         onValueChange = { editGenre = it },
                         label = { Text("Genre") },
                         singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = adminOutlinedFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
@@ -845,24 +871,30 @@ fun AdminSongManager(
                         onValueChange = { editDescription = it },
                         label = { Text("Description") },
                         maxLines = 3,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = adminOutlinedFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
+
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(AdminPalette.SubtleSurface)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        Text("Published Live", color = Color.White, fontSize = 14.sp)
+                        Column {
+                            Text("Published Live", color = AdminPalette.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                            Text("Visible to listeners in Online Library", color = AdminPalette.TextSecondary, fontSize = 11.sp)
+                        }
                         Switch(
                             checked = editPublished,
                             onCheckedChange = { editPublished = it },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color(0xFF10B981),
-                                checkedTrackColor = Color(0xFF10B981).copy(alpha = 0.4f)
+                                checkedThumbColor = AdminPalette.AccentSuccess,
+                                checkedTrackColor = AdminPalette.AccentSuccessSoft
                             )
                         )
                     }
@@ -896,57 +928,65 @@ fun AdminSongManager(
                             }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8))
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentPrimary,
+                        contentColor = Color.Black
+                    )
                 ) {
                     if (isSaving) {
                         CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
-                        Text("Save Changes", color = Color.Black, fontWeight = FontWeight.Bold)
+                        Text("Save Changes", fontWeight = FontWeight.Bold)
                     }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { songToEdit = null }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
     }
 
-    // Delete Confirmation Dialog
+    // --- Delete Confirmation Dialog ---
     if (songToDelete != null) {
         val song = songToDelete!!
-        var isDeleting by remember { mutableStateOf(false) }
+        var isDeleting by remember(song.id) { mutableStateOf(false) }
 
         AlertDialog(
             onDismissRequest = { if (!isDeleting) songToDelete = null },
-            containerColor = Color(0xFF13172B),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Text("Delete Song?", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Delete Song?", color = AdminPalette.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             },
             text = {
                 Column {
                     Text(
                         text = "Are you sure you want to permanently delete \"${song.title}\" by ${song.artist}?",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 13.5.sp
+                        color = AdminPalette.TextPrimary.copy(alpha = 0.88f),
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp
                     )
                     Spacer(modifier = Modifier.height(14.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
                             .clickable { deleteStorageFiles = !deleteStorageFiles }
+                            .padding(vertical = 4.dp)
                     ) {
                         Checkbox(
                             checked = deleteStorageFiles,
                             onCheckedChange = { deleteStorageFiles = it },
-                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFFEF4444))
+                            colors = CheckboxDefaults.colors(checkedColor = AdminPalette.AccentDangerSolid)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Also delete files from Storage (music, covers, lyrics)",
-                            color = Color.White.copy(alpha = 0.8f),
+                            color = AdminPalette.TextSecondary,
                             fontSize = 12.sp
                         )
                     }
@@ -966,36 +1006,41 @@ fun AdminSongManager(
                             }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentDangerSolid,
+                        contentColor = Color.White
+                    )
                 ) {
                     if (isDeleting) {
                         CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
-                        Text("Delete", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Delete", fontWeight = FontWeight.Bold)
                     }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { songToDelete = null }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
     }
 
-    // Bulk Delete Confirmation Dialog
+    // --- Bulk Delete Confirmation Dialog ---
     if (showBulkDeleteDialog) {
         AlertDialog(
             onDismissRequest = { if (!isBulkDeleting) showBulkDeleteDialog = false },
-            containerColor = Color(0xFF13172B),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Text("Delete Selected Songs?", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Delete Selected Songs?", color = AdminPalette.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             },
             text = {
                 Column {
                     Text(
                         text = "Are you sure you want to permanently delete ${selectedSongIds.size} selected song(s)?",
-                        color = Color.White.copy(alpha = 0.85f),
+                        color = AdminPalette.TextPrimary.copy(alpha = 0.88f),
                         fontSize = 13.5.sp
                     )
                     Spacer(modifier = Modifier.height(14.dp))
@@ -1003,17 +1048,19 @@ fun AdminSongManager(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
                             .clickable { bulkDeleteStorageFiles = !bulkDeleteStorageFiles }
+                            .padding(vertical = 4.dp)
                     ) {
                         Checkbox(
                             checked = bulkDeleteStorageFiles,
                             onCheckedChange = { bulkDeleteStorageFiles = it },
-                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFFEF4444))
+                            colors = CheckboxDefaults.colors(checkedColor = AdminPalette.AccentDangerSolid)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Also delete files from Storage (music, covers, lyrics)",
-                            color = Color.White.copy(alpha = 0.8f),
+                            color = AdminPalette.TextSecondary,
                             fontSize = 12.sp
                         )
                     }
@@ -1024,92 +1071,98 @@ fun AdminSongManager(
                     onClick = {
                         isBulkDeleting = true
                         val songsToDelete = filteredSongs.filter { selectedSongIds.contains(it.id) }
-                        viewModel.deleteMultipleAdminSongs(songsToDelete, deleteStorageFiles = bulkDeleteStorageFiles) { success, msg ->
+                        viewModel.deleteMultipleAdminSongs(songsToDelete, deleteStorageFiles = bulkDeleteStorageFiles) { _, msg ->
                             isBulkDeleting = false
                             showBulkDeleteDialog = false
                             selectedSongIds = emptySet()
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentDangerSolid,
+                        contentColor = Color.White
+                    )
                 ) {
                     if (isBulkDeleting) {
                         CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
-                        Text("Delete All (${selectedSongIds.size})", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Delete All (${selectedSongIds.size})", fontWeight = FontWeight.Bold)
                     }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showBulkDeleteDialog = false }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Search & Refresh Row
+        // --- Search & Refresh Row ---
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search songs, artists, genres...", fontSize = 13.sp) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.5f), modifier = Modifier.size(18.dp)) },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.size(16.dp))
-                        }
-                    }
-                },
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedBorderColor = Color(0xFF38BDF8),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.2f)
-                ),
+            AdminSearchField(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "Search tracks, artists, genres...",
                 modifier = Modifier
                     .weight(1f)
-                    .height(48.dp)
-                    .testTag("search_admin_songs_input"),
-                shape = RoundedCornerShape(14.dp)
+                    .testTag("search_admin_songs_input")
             )
 
-            IconButton(
+            AdminRefreshButton(
+                isLoading = isLoading,
                 onClick = { viewModel.loadAdminSongs() },
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color.White.copy(alpha = 0.08f))
-                    .testTag("refresh_admin_songs_button")
-            ) {
-                if (isLoading) {
-                    CircularProgressIndicator(color = Color(0xFF38BDF8), modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White, modifier = Modifier.size(20.dp))
-                }
-            }
+                modifier = Modifier.testTag("refresh_admin_songs_button")
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Songs count & Bulk Selection Bar
+        // --- Status Filter Pills & Bulk Selection Bar ---
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AdminFilterPill(
+                label = "All (${songs.size})",
+                isSelected = statusFilter == "all",
+                onClick = { statusFilter = "all" }
+            )
+            AdminFilterPill(
+                label = "Live ($liveCount)",
+                isSelected = statusFilter == "live",
+                selectedColor = AdminPalette.AccentSuccess,
+                onClick = { statusFilter = "live" }
+            )
+            AdminFilterPill(
+                label = "Draft ($draftCount)",
+                isSelected = statusFilter == "draft",
+                selectedColor = AdminPalette.AccentWarning,
+                onClick = { statusFilter = "draft" }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Total Supabase Tracks: ${filteredSongs.size}",
-                color = Color.White.copy(alpha = 0.5f),
-                fontSize = 11.5.sp,
-                modifier = Modifier.padding(start = 4.dp)
+                text = "Showing ${filteredSongs.size} track${if (filteredSongs.size == 1) "" else "s"}",
+                color = AdminPalette.TextSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(start = 2.dp)
             )
 
             if (filteredSongs.isNotEmpty()) {
@@ -1119,63 +1172,59 @@ fun AdminSongManager(
                 ) {
                     TextButton(
                         onClick = {
-                            if (selectedSongIds.size == filteredSongs.size) {
-                                selectedSongIds = emptySet()
+                            selectedSongIds = if (selectedSongIds.size == filteredSongs.size) {
+                                emptySet()
                             } else {
-                                selectedSongIds = filteredSongs.map { it.id }.toSet()
+                                filteredSongs.map { it.id }.toSet()
                             }
                         },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Text(
                             text = if (selectedSongIds.size == filteredSongs.size && filteredSongs.isNotEmpty()) "Deselect All" else "Select All",
-                            color = Color(0xFF38BDF8),
-                            fontSize = 11.5.sp
+                            color = AdminPalette.AccentPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
                         )
                     }
 
                     if (selectedSongIds.isNotEmpty()) {
                         Button(
                             onClick = { showBulkDeleteDialog = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp)
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AdminPalette.AccentDangerSolid,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp)
                         ) {
-                            Text("Delete (${selectedSongIds.size})", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("Delete (${selectedSongIds.size})", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         if (filteredSongs.isEmpty() && !isLoading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 40.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.LibraryMusic, contentDescription = null, tint = Color.White.copy(alpha = 0.3f), modifier = Modifier.size(48.dp))
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("No songs found in Supabase", color = Color.White.copy(alpha = 0.7f), fontSize = 14.sp)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = onSwitchToUploadTab,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8)),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Upload First Track", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                    }
-                }
-            }
+            AdminEmptyStateCard(
+                icon = Icons.Default.LibraryMusic,
+                title = if (songs.isEmpty()) "Catalog Is Empty" else "No Matching Tracks",
+                subtitle = if (songs.isEmpty()) {
+                    "Upload your first track to build the online catalog."
+                } else {
+                    "Try adjusting your search query or visibility filter."
+                },
+                actionLabel = if (songs.isEmpty()) "Upload First Track" else null,
+                onAction = if (songs.isEmpty()) onSwitchToUploadTab else null
+            )
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 90.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = bottomPadding + 20.dp)
             ) {
                 items(filteredSongs, key = { it.id }) { song ->
                     val isSelected = selectedSongIds.contains(song.id)
@@ -1219,148 +1268,221 @@ private fun AdminSongRow(
 ) {
     val context = LocalContext.current
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .liquidGlass(cornerRadius = 16.dp, borderWidth = 0.5.dp, alpha = 0.06f)
+            .liquidGlass(
+                cornerRadius = 16.dp,
+                borderWidth = 0.75.dp,
+                alpha = if (isSelected) 0.11f else 0.06f,
+                refractBackdrop = false
+            )
             .clickable { onSelectionChanged(!isSelected) }
-            .padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Checkbox(
-            checked = isSelected,
-            onCheckedChange = onSelectionChanged,
-            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF38BDF8)),
-            modifier = Modifier.size(24.dp)
-        )
-
-        Spacer(modifier = Modifier.width(6.dp))
-
-        // Thumbnail artwork
-        Box(
-            modifier = Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color.Black.copy(alpha = 0.3f)),
-            contentAlignment = Alignment.Center
+        // --- Tier 1: Identity & Primary Play Action ---
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            val artUrl = remember(song) {
-                val res = com.example.data.AudioSourceResolver.resolveArtworkUri(song) ?: song.artworkUri ?: song.coverUrl
-                if (!res.isNullOrBlank() && !res.equals("null", ignoreCase = true)) {
-                    com.example.data.AudioSourceResolver.sanitizeArtworkUrl(res)
-                } else null
-            }
-            var hasArtError by remember(artUrl) { mutableStateOf(false) }
+            Checkbox(
+                checked = isSelected,
+                onCheckedChange = onSelectionChanged,
+                colors = CheckboxDefaults.colors(
+                    checkedColor = AdminPalette.AccentPrimary,
+                    checkmarkColor = Color.Black,
+                    uncheckedColor = AdminPalette.TextTertiary
+                ),
+                modifier = Modifier.size(22.dp)
+            )
 
-            if (!artUrl.isNullOrBlank() && !hasArtError) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(artUrl)
-                        .crossfade(true)
-                        .listener(onError = { _, _ -> hasArtError = true })
-                        .build(),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
-            } else {
-                Text(
-                    text = song.title.take(1).uppercase(),
-                    color = Color.White.copy(alpha = 0.7f),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
-                )
-            }
-        }
+            Spacer(modifier = Modifier.width(10.dp))
 
-        Spacer(modifier = Modifier.width(10.dp))
+            Box(
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(AdminPalette.InsetSurface)
+                    .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(11.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                val artUrl = remember(song) {
+                    val res = AudioSourceResolver.resolveArtworkUri(song) ?: song.artworkUri ?: song.coverUrl
+                    if (!res.isNullOrBlank() && !res.equals("null", ignoreCase = true)) {
+                        AudioSourceResolver.sanitizeArtworkUrl(res)
+                    } else null
+                }
+                var hasArtError by remember(artUrl) { mutableStateOf(false) }
 
-        // Title and artist
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = song.title,
-                    color = Color.White,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                // Published badge
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (song.isPublished) Color(0xFF10B981).copy(alpha = 0.2f) else Color(0xFFF59E0B).copy(alpha = 0.2f))
-                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                ) {
+                if (!artUrl.isNullOrBlank() && !hasArtError) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(artUrl)
+                            .crossfade(true)
+                            .listener(onError = { _, _ -> hasArtError = true })
+                            .build(),
+                        contentDescription = song.title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } else {
                     Text(
-                        text = if (song.isPublished) "Live" else "Draft",
-                        color = if (song.isPublished) Color(0xFF10B981) else Color(0xFFF59E0B),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
+                        text = song.title.take(1).uppercase(),
+                        color = AdminPalette.TextSecondary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.width(12.dp))
 
-            Text(
-                text = "${song.artist} • ${song.genre}",
-                color = Color.White.copy(alpha = 0.55f),
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        // Action Buttons
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            // Play preview in existing ExoPlayer
-            IconButton(onClick = onPlayClick, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.PlayArrow, contentDescription = "Play", tint = Color(0xFF38BDF8), modifier = Modifier.size(20.dp))
-            }
-
-            // Toggle publish
-            IconButton(onClick = onTogglePublish, modifier = Modifier.size(34.dp)) {
-                Icon(
-                    imageVector = if (song.isPublished) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                    contentDescription = "Toggle Visibility",
-                    tint = if (song.isPublished) Color(0xFF10B981) else Color.White.copy(alpha = 0.4f),
-                    modifier = Modifier.size(18.dp)
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = song.title,
+                        color = AdminPalette.TextPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    AdminStatusPill(
+                        label = if (song.isPublished) "Live" else "Draft",
+                        color = if (song.isPublished) AdminPalette.AccentSuccess else AdminPalette.AccentWarning
+                    )
+                }
+                Text(
+                    text = "${song.artist} · ${song.genre.ifBlank { "Music" }}",
+                    color = AdminPalette.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // Edit Cover
+            Spacer(modifier = Modifier.width(8.dp))
+
             IconButton(
+                onClick = onPlayClick,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(AdminPalette.AccentPrimarySoft)
+                    .border(0.75.dp, AdminPalette.AccentPrimary.copy(alpha = 0.35f), CircleShape)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Play Track",
+                    tint = AdminPalette.AccentPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        HorizontalDivider(color = AdminPalette.BorderHairline, thickness = 0.5.dp)
+
+        // --- Tier 2: Spacious Quick Actions Bar ---
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SongQuickActionPill(
+                icon = if (song.isPublished) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                label = if (song.isPublished) "Live" else "Hidden",
+                tint = if (song.isPublished) AdminPalette.AccentSuccess else AdminPalette.TextSecondary,
+                onClick = onTogglePublish,
+                modifier = Modifier.weight(1f)
+            )
+            SongQuickActionPill(
+                icon = Icons.Default.Image,
+                label = "Cover",
+                tint = AdminPalette.AccentLavender,
                 onClick = onEditCoverClick,
                 modifier = Modifier
-                    .size(34.dp)
+                    .weight(1f)
                     .testTag("edit_cover_btn_${song.id}")
-            ) {
-                Icon(Icons.Default.Image, contentDescription = "Edit Cover", tint = Color(0xFFC084FC), modifier = Modifier.size(17.dp))
-            }
-
-            // Edit Lyrics
-            IconButton(
+            )
+            SongQuickActionPill(
+                icon = Icons.Default.Subtitles,
+                label = "Lyrics",
+                tint = AdminPalette.AccentWarning,
                 onClick = onEditLyricsClick,
                 modifier = Modifier
-                    .size(34.dp)
+                    .weight(1f)
                     .testTag("edit_lyrics_btn_${song.id}")
+            )
+            SongQuickActionPill(
+                icon = Icons.Default.Edit,
+                label = "Edit",
+                tint = AdminPalette.TextPrimary,
+                onClick = onEditClick,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                onClick = onDeleteClick,
+                shape = RoundedCornerShape(9.dp),
+                color = AdminPalette.AccentDangerSoft,
+                border = BorderStroke(0.5.dp, AdminPalette.AccentDanger.copy(alpha = 0.25f)),
+                modifier = Modifier.size(34.dp)
             ) {
-                Icon(Icons.Default.Subtitles, contentDescription = "Edit Lyrics", tint = Color(0xFFF59E0B), modifier = Modifier.size(17.dp))
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = "Delete Song",
+                        tint = AdminPalette.AccentDanger,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
+        }
+    }
+}
 
-            // Edit
-            IconButton(onClick = onEditClick, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Edit, contentDescription = "Edit", tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(17.dp))
-            }
-
-            // Delete
-            IconButton(onClick = onDeleteClick, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFEF4444).copy(alpha = 0.85f), modifier = Modifier.size(18.dp))
-            }
+@Composable
+private fun SongQuickActionPill(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(9.dp),
+        color = AdminPalette.SubtleSurface,
+        border = BorderStroke(0.5.dp, AdminPalette.BorderHairline),
+        modifier = modifier.height(34.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = label,
+                color = AdminPalette.TextPrimary.copy(alpha = 0.85f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

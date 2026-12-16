@@ -6,10 +6,9 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,13 +22,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -38,11 +38,13 @@ import com.example.data.BulkTrackItem
 import com.example.data.BulkUploadEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun BulkUploadScreen(
     viewModel: MusicViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bottomPadding: Dp = 110.dp
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -66,7 +68,7 @@ fun BulkUploadScreen(
             try {
                 previewPlayer.stop()
                 previewPlayer.release()
-            } catch (t: Throwable) {}
+            } catch (_: Throwable) {}
         }
     }
 
@@ -96,21 +98,17 @@ fun BulkUploadScreen(
         }
     }
 
-    // Dialog for editing an individual track before upload
     var editingTrackIndex by remember { mutableStateOf<Int?>(null) }
 
-    // Folder Picker via Storage Access Framework
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
             try {
-                // Persist read permission across sessions
                 val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
                 context.contentResolver.takePersistableUriPermission(uri, flags)
-            } catch (t: Throwable) {
-                // Ignore if not supported on the provider
-            }
+            } catch (_: Throwable) {}
+
             selectedFolderUri = uri
             isScanning = true
             scanProgressText = "Scanning directory..."
@@ -137,117 +135,114 @@ fun BulkUploadScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(bottom = 140.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = bottomPadding + 24.dp)
     ) {
         // --- Header Card ---
         item {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.12f)
-                    .padding(16.dp)
-            ) {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(Color(0xFF38BDF8), Color(0xFF6366F1))
-                                    )
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Default.DriveFolderUpload,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Bulk Folder Music Upload",
-                                color = Color.White,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "Batch scan audio, auto-match covers & lyrics, upload to Supabase",
-                                color = Color.White.copy(alpha = 0.65f),
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Select Folder Button
-                    Button(
-                        onClick = {
-                            if (!isUploading) {
-                                folderPickerLauncher.launch(null)
-                            }
-                        },
-                        enabled = !isUploading && !isScanning,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(44.dp)
-                            .testTag("bulk_select_folder_button"),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF38BDF8),
-                            contentColor = Color.Black
+            AdminSurfaceCard(alpha = 0.09f) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    AdminIconBadge(
+                        icon = Icons.Default.DriveFolderUpload,
+                        tint = AdminPalette.AccentPrimary,
+                        size = 44.dp,
+                        iconSize = 22.dp,
+                        cornerRadius = 12.dp
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Bulk Folder Import",
+                            color = AdminPalette.TextPrimary,
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.Bold
                         )
-                    ) {
-                        if (isScanning) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.Black, strokeWidth = 2.dp)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(scanProgressText, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        } else {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = if (scannedTracks.isEmpty()) "Select Music Folder" else "Choose Different Folder",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
+                        Text(
+                            text = "Scan a folder, auto-pair covers & LRC files, and batch publish",
+                            color = AdminPalette.TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Button(
+                    onClick = {
+                        if (!isUploading) {
+                            folderPickerLauncher.launch(null)
                         }
+                    },
+                    enabled = !isUploading && !isScanning,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                        .testTag("bulk_select_folder_button"),
+                    shape = RoundedCornerShape(13.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentPrimary,
+                        contentColor = Color.Black,
+                        disabledContainerColor = AdminPalette.AccentPrimary.copy(alpha = 0.35f)
+                    )
+                ) {
+                    if (isScanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = Color.Black,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = scanProgressText,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (scannedTracks.isEmpty()) "Select Music Folder" else "Choose Different Folder",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.5.sp
+                        )
                     }
                 }
             }
         }
 
-        // --- Summary & Action Controls (if tracks found) ---
+        // --- Summary & Action Controls ---
         if (scannedTracks.isNotEmpty()) {
             item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .liquidGlass(cornerRadius = 16.dp, borderWidth = 0.75.dp, alpha = 0.08f)
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                AdminSurfaceCard(
+                    cornerRadius = 16.dp,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
                 ) {
-                    Column {
-                        Text(
-                            text = "${scannedTracks.size} Tracks Found",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
-                        )
-                        Text(
-                            text = "$selectedCount selected • $completedCount completed" + if (duplicatesCount > 0) " • $duplicatesCount duplicates" else "",
-                            color = Color.White.copy(alpha = 0.6f),
-                            fontSize = 11.5.sp
-                        )
-                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${scannedTracks.size} Tracks Discovered",
+                                color = AdminPalette.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "$selectedCount selected · $completedCount uploaded" +
+                                    if (duplicatesCount > 0) " · $duplicatesCount duplicate" else "",
+                                color = AdminPalette.TextSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         TextButton(
                             onClick = {
                                 val allSelected = scannedTracks.all { it.isSelected }
@@ -256,70 +251,78 @@ fun BulkUploadScreen(
                             enabled = !isUploading
                         ) {
                             Text(
-                                text = if (scannedTracks.all { it.isSelected }) "Deselect" else "Select All",
-                                color = Color(0xFF38BDF8),
-                                fontSize = 12.sp
+                                text = if (scannedTracks.all { it.isSelected }) "Deselect All" else "Select All",
+                                color = AdminPalette.AccentPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
                 }
             }
 
-            // --- Overall Upload Progress Bar (when active or finished) ---
+            // --- Overall Upload Progress Bar ---
             if (isUploading || completedCount > 0) {
                 item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .liquidGlass(cornerRadius = 16.dp, borderWidth = 0.75.dp, alpha = 0.12f)
-                            .padding(14.dp)
+                    AdminSurfaceCard(
+                        cornerRadius = 16.dp,
+                        tintColor = AdminPalette.AccentSuccess,
+                        alpha = 0.09f,
+                        contentPadding = PaddingValues(14.dp)
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = if (isUploading) "Uploading Track ${currentUploadIndex + 1} of $selectedCount" else "Upload Complete!",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                                Text(
-                                    text = "$completedCount / $selectedCount",
-                                    color = Color(0xFF34D399),
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                            }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isUploading) "Uploading Track ${currentUploadIndex + 1} of $selectedCount" else "Batch Upload Complete",
+                                color = AdminPalette.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.5.sp
+                            )
+                            Text(
+                                text = "$completedCount / $selectedCount",
+                                color = AdminPalette.AccentSuccess,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                        }
 
-                            val progressFraction = if (selectedCount > 0) completedCount.toFloat() / selectedCount.toFloat() else 0f
-                            LinearProgressIndicator(
-                                progress = { progressFraction.coerceIn(0f, 1f) },
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        val progressFraction = if (selectedCount > 0) completedCount.toFloat() / selectedCount.toFloat() else 0f
+                        LinearProgressIndicator(
+                            progress = { progressFraction.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = AdminPalette.AccentSuccess,
+                            trackColor = Color.White.copy(alpha = 0.12f)
+                        )
+
+                        if (isUploading) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    activeUploadJob?.cancel()
+                                    isUploading = false
+                                    Toast.makeText(context, "Bulk upload paused", Toast.LENGTH_SHORT).show()
+                                },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = Color(0xFF34D399),
-                                trackColor = Color.White.copy(alpha = 0.1f),
-                            )
-
-                            if (isUploading) {
-                                Button(
-                                    onClick = {
-                                        activeUploadJob?.cancel()
-                                        isUploading = false
-                                        Toast.makeText(context, "Bulk upload paused", Toast.LENGTH_SHORT).show()
-                                    },
-                                    modifier = Modifier.fillMaxWidth().height(36.dp),
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444).copy(alpha = 0.2f), contentColor = Color(0xFFEF4444))
-                                ) {
-                                    Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Cancel Bulk Upload", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(0.75.dp, AdminPalette.AccentDanger.copy(alpha = 0.5f)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = AdminPalette.AccentDangerSoft,
+                                    contentColor = AdminPalette.AccentDanger
+                                )
+                            ) {
+                                Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Cancel Bulk Upload", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -348,7 +351,7 @@ fun BulkUploadScreen(
                                         previewingTrackId = null
                                         isPreviewPlaying = false
                                     }
-                                } catch (t: Throwable) {}
+                                } catch (_: Throwable) {}
 
                                 isUploading = true
                                 activeUploadJob = coroutineScope.launch {
@@ -358,8 +361,7 @@ fun BulkUploadScreen(
 
                                         val res = BulkUploadEngine.uploadTrack(context, item, repository) { status, msg ->
                                             scannedTracks = scannedTracks.toMutableList().also { list ->
-                                                val updated = list[idx].copy(status = status, progressMessage = msg)
-                                                list[idx] = updated
+                                                list[idx] = list[idx].copy(status = status, progressMessage = msg)
                                             }
                                         }
 
@@ -395,12 +397,13 @@ fun BulkUploadScreen(
                             enabled = selectedCount > 0,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(46.dp)
+                                .height(48.dp)
                                 .testTag("bulk_start_upload_button"),
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF10B981),
-                                contentColor = Color.White
+                                containerColor = AdminPalette.AccentSuccess,
+                                contentColor = Color.Black,
+                                disabledContainerColor = AdminPalette.AccentSuccess.copy(alpha = 0.3f)
                             )
                         ) {
                             Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -408,7 +411,7 @@ fun BulkUploadScreen(
                             Text(
                                 text = "Start Upload ($selectedCount)",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.5.sp
+                                fontSize = 14.sp
                             )
                         }
 
@@ -416,24 +419,26 @@ fun BulkUploadScreen(
                             OutlinedButton(
                                 onClick = {
                                     scannedTracks = scannedTracks.map {
-                                        if (it.status == BulkItemStatus.FAILED) it.copy(status = BulkItemStatus.PENDING, isSelected = true) else it
+                                        if (it.status == BulkItemStatus.FAILED) {
+                                            it.copy(status = BulkItemStatus.PENDING, isSelected = true)
+                                        } else it
                                     }
                                 },
-                                modifier = Modifier.height(46.dp),
+                                modifier = Modifier.height(48.dp),
                                 shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF59E0B))
+                                border = BorderStroke(0.75.dp, AdminPalette.AccentWarning.copy(alpha = 0.55f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = AdminPalette.AccentWarning)
                             ) {
                                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Retry ($failedCount)", fontSize = 12.sp)
+                                Text("Retry ($failedCount)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
                 }
             }
 
-            // --- Scanned Tracks List: ALL DETECTED TRACKS IN VERTICAL LIST ---
+            // --- Scanned Tracks List ---
             itemsIndexed(
                 items = scannedTracks,
                 key = { _, track -> track.id }
@@ -457,39 +462,12 @@ fun BulkUploadScreen(
                 )
             }
         } else if (!isScanning) {
-            // Empty state helper
             item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.06f)
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.QueueMusic,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.35f),
-                            modifier = Modifier.size(48.dp)
-                        )
-                        Text(
-                            text = "No Tracks Loaded",
-                            color = Color.White,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 15.sp
-                        )
-                        Text(
-                            text = "Tap 'Select Music Folder' above to choose a directory containing audio files on your device.",
-                            color = Color.White.copy(alpha = 0.5f),
-                            fontSize = 12.sp,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                        )
-                    }
-                }
+                AdminEmptyStateCard(
+                    icon = Icons.Default.QueueMusic,
+                    title = "No Tracks Loaded",
+                    subtitle = "Select a folder on your device containing MP3 files, artwork, and optional .lrc lyrics."
+                )
             }
         }
     }
@@ -499,16 +477,22 @@ fun BulkUploadScreen(
         val index = editingTrackIndex!!
         val track = scannedTracks.getOrNull(index)
         if (track != null) {
-            var editTitle by remember { mutableStateOf(track.title) }
-            var editArtist by remember { mutableStateOf(track.artist) }
-            var editAlbum by remember { mutableStateOf(track.album) }
-            var editGenre by remember { mutableStateOf(track.genre) }
+            var editTitle by remember(track.id) { mutableStateOf(track.title) }
+            var editArtist by remember(track.id) { mutableStateOf(track.artist) }
+            var editAlbum by remember(track.id) { mutableStateOf(track.album) }
+            var editGenre by remember(track.id) { mutableStateOf(track.genre) }
 
             AlertDialog(
                 onDismissRequest = { editingTrackIndex = null },
-                containerColor = Color(0xFF0F172A),
+                containerColor = AdminPalette.DialogSurface,
+                shape = RoundedCornerShape(22.dp),
                 title = {
-                    Text("Edit Track Metadata", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(
+                        text = "Edit Track Metadata",
+                        color = AdminPalette.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp
+                    )
                 },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -517,48 +501,36 @@ fun BulkUploadScreen(
                             onValueChange = { editTitle = it },
                             label = { Text("Song Title") },
                             singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = Color(0xFF38BDF8)
-                            )
+                            colors = adminOutlinedFieldColors()
                         )
                         OutlinedTextField(
                             value = editArtist,
                             onValueChange = { editArtist = it },
                             label = { Text("Artist") },
                             singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = Color(0xFF38BDF8)
-                            )
+                            colors = adminOutlinedFieldColors()
                         )
                         OutlinedTextField(
                             value = editAlbum,
                             onValueChange = { editAlbum = it },
                             label = { Text("Album") },
                             singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = Color(0xFF38BDF8)
-                            )
+                            colors = adminOutlinedFieldColors()
                         )
                         OutlinedTextField(
                             value = editGenre,
                             onValueChange = { editGenre = it },
                             label = { Text("Genre") },
                             singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = Color(0xFF38BDF8)
-                            )
+                            colors = adminOutlinedFieldColors()
                         )
                     }
                 },
@@ -575,14 +547,18 @@ fun BulkUploadScreen(
                             }
                             editingTrackIndex = null
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8), contentColor = Color.Black)
+                        shape = RoundedCornerShape(11.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AdminPalette.AccentPrimary,
+                            contentColor = Color.Black
+                        )
                     ) {
                         Text("Save Changes", fontWeight = FontWeight.Bold)
                     }
                 },
                 dismissButton = {
                     TextButton(onClick = { editingTrackIndex = null }) {
-                        Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                        Text("Cancel", color = AdminPalette.TextSecondary)
                     }
                 }
             )
@@ -601,193 +577,203 @@ fun BulkTrackCard(
 ) {
     val durationSec = track.audioDurationMs / 1000
     val durationStr = if (durationSec > 0) {
-        String.format(java.util.Locale.getDefault(), "%d:%02d", durationSec / 60, durationSec % 60)
+        String.format(Locale.getDefault(), "%d:%02d", durationSec / 60, durationSec % 60)
     } else {
         "--:--"
     }
-    val sizeMbStr = String.format(java.util.Locale.getDefault(), "%.1f MB", track.audioSizeBytes / (1024f * 1024f))
-    val formatStr = track.audioFileName.substringAfterLast(".", "MP3").uppercase(java.util.Locale.ROOT)
+    val sizeMbStr = String.format(Locale.getDefault(), "%.1f MB", track.audioSizeBytes / (1024f * 1024f))
+    val formatStr = track.audioFileName.substringAfterLast(".", "MP3").uppercase(Locale.ROOT)
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .liquidGlass(
                 cornerRadius = 16.dp,
                 borderWidth = 0.75.dp,
-                alpha = if (track.isSelected) 0.14f else 0.06f
+                alpha = if (track.isSelected) 0.11f else 0.055f,
+                refractBackdrop = false
             )
             .clickable { onToggleSelect() }
-            .padding(12.dp)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = track.isSelected,
-                    onCheckedChange = { onToggleSelect() },
-                    colors = CheckboxDefaults.colors(
-                        checkedColor = Color(0xFF38BDF8),
-                        checkmarkColor = Color.Black,
-                        uncheckedColor = Color.White.copy(alpha = 0.4f)
-                    )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = track.isSelected,
+                onCheckedChange = { onToggleSelect() },
+                colors = CheckboxDefaults.colors(
+                    checkedColor = AdminPalette.AccentPrimary,
+                    checkmarkColor = Color.Black,
+                    uncheckedColor = AdminPalette.TextTertiary
                 )
+            )
 
-                Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(4.dp))
 
-                // Artwork Thumbnail
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.White.copy(alpha = 0.08f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (track.coverUri != null) {
-                        AsyncImage(
-                            model = track.coverUri,
-                            contentDescription = "Cover preview",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop
-                        )
-                    } else {
-                        Icon(
-                            Icons.Default.MusicNote,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.4f),
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.width(10.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track.title,
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${track.artist} • ${track.album.ifBlank { "Single" }}",
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "$formatStr • $sizeMbStr • $durationStr" + if (track.genre.isNotBlank()) " • ${track.genre}" else "",
-                        color = Color.White.copy(alpha = 0.45f),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Audio preview button
-                IconButton(
-                    onClick = onToggleAudioPreview,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(if (isPreviewing) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.1f))
-                ) {
-                    Icon(
-                        imageVector = if (isPreviewing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPreviewing) "Pause Preview" else "Play Preview",
-                        tint = if (isPreviewing) Color.Black else Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(2.dp))
-
-                // Edit metadata button
-                IconButton(
-                    onClick = onEditMetadata,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.06f))
-                ) {
-                    Icon(
-                        Icons.Default.Edit,
-                        contentDescription = "Edit Metadata",
-                        tint = Color.White.copy(alpha = 0.75f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            // Badges row: Companion cover, lyrics, duplicate status, and upload status
-            Row(
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 48.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(AdminPalette.InsetSurface)
+                    .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
             ) {
                 if (track.coverUri != null) {
-                    TrackStatusBadge(label = "Artwork", color = Color(0xFFEC4899), icon = Icons.Default.Image)
-                }
-                if (track.lyricsUri != null) {
-                    TrackStatusBadge(label = "LRC", color = Color(0xFF8B5CF6), icon = Icons.Default.Notes)
-                }
-                if (track.isDuplicate) {
-                    TrackStatusBadge(label = "Duplicate", color = Color(0xFFF59E0B), icon = Icons.Default.Warning)
-                }
-
-                Spacer(modifier = Modifier.weight(1f))
-
-                when (track.status) {
-                    BulkItemStatus.PENDING -> {
-                        Text("Pending", color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp)
-                    }
-                    BulkItemStatus.PREPARING,
-                    BulkItemStatus.UPLOADING_AUDIO,
-                    BulkItemStatus.UPLOADING_COVER,
-                    BulkItemStatus.UPLOADING_LYRICS,
-                    BulkItemStatus.INSERTING_DATABASE -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = Color(0xFF38BDF8))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(track.progressMessage.ifBlank { "Uploading..." }, color = Color(0xFF38BDF8), fontSize = 11.sp)
-                        }
-                    }
-                    BulkItemStatus.COMPLETED -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Completed", color = Color(0xFF34D399), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    BulkItemStatus.FAILED -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Error, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Upload failed", color = Color(0xFFEF4444), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    BulkItemStatus.SKIPPED -> {
-                        Text("Skipped", color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp)
-                    }
+                    AsyncImage(
+                        model = track.coverUri,
+                        contentDescription = "Cover preview",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } else {
+                    Icon(
+                        Icons.Default.MusicNote,
+                        contentDescription = null,
+                        tint = AdminPalette.TextTertiary,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
 
-            if (!track.errorMessage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = track.errorMessage ?: "",
-                    color = Color(0xFFEF4444),
+                    text = track.title,
+                    color = AdminPalette.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${track.artist} · ${track.album.ifBlank { "Single" }}",
+                    color = AdminPalette.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "$formatStr · $sizeMbStr · $durationStr" +
+                        if (track.genre.isNotBlank()) " · ${track.genre}" else "",
+                    color = AdminPalette.TextTertiary,
                     fontSize = 11.sp,
-                    modifier = Modifier.padding(start = 48.dp)
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            IconButton(
+                onClick = onToggleAudioPreview,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(if (isPreviewing) AdminPalette.AccentPrimary else AdminPalette.SubtleSurface)
+                    .border(0.75.dp, AdminPalette.BorderHairline, CircleShape)
+            ) {
+                Icon(
+                    imageVector = if (isPreviewing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = if (isPreviewing) "Pause Preview" else "Play Preview",
+                    tint = if (isPreviewing) Color.Black else AdminPalette.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            IconButton(
+                onClick = onEditMetadata,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(AdminPalette.SubtleSurface)
+                    .border(0.75.dp, AdminPalette.BorderHairline, CircleShape)
+            ) {
+                Icon(
+                    Icons.Default.Edit,
+                    contentDescription = "Edit Metadata",
+                    tint = AdminPalette.TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 48.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (track.coverUri != null) {
+                TrackStatusBadge(label = "Artwork", color = AdminPalette.AccentLavender, icon = Icons.Default.Image)
+            }
+            if (track.lyricsUri != null) {
+                TrackStatusBadge(label = "LRC", color = AdminPalette.AccentPrimary, icon = Icons.Default.Notes)
+            }
+            if (track.isDuplicate) {
+                TrackStatusBadge(label = "Duplicate", color = AdminPalette.AccentWarning, icon = Icons.Default.Warning)
+            }
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            when (track.status) {
+                BulkItemStatus.PENDING -> {
+                    Text("Ready", color = AdminPalette.TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
+                BulkItemStatus.PREPARING,
+                BulkItemStatus.UPLOADING_AUDIO,
+                BulkItemStatus.UPLOADING_COVER,
+                BulkItemStatus.UPLOADING_LYRICS,
+                BulkItemStatus.INSERTING_DATABASE -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.5.dp,
+                            color = AdminPalette.AccentPrimary
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = track.progressMessage.ifBlank { "Uploading..." },
+                            color = AdminPalette.AccentPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                BulkItemStatus.COMPLETED -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = AdminPalette.AccentSuccess, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Uploaded", color = AdminPalette.AccentSuccess, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                BulkItemStatus.FAILED -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Error, contentDescription = null, tint = AdminPalette.AccentDanger, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Failed", color = AdminPalette.AccentDanger, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                BulkItemStatus.SKIPPED -> {
+                    Text("Skipped", color = AdminPalette.TextTertiary, fontSize = 11.sp)
+                }
+            }
+        }
+
+        if (!track.errorMessage.isNullOrBlank()) {
+            Text(
+                text = track.errorMessage ?: "",
+                color = AdminPalette.AccentDanger,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(start = 48.dp)
+            )
         }
     }
 }
@@ -796,17 +782,11 @@ fun BulkTrackCard(
 fun TrackStatusBadge(
     label: String,
     color: Color,
-    icon: androidx.compose.ui.graphics.vector.ImageVector
+    icon: ImageVector
 ) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(color.copy(alpha = 0.15f))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(11.dp))
-        Spacer(modifier = Modifier.width(3.dp))
-        Text(label, color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-    }
+    AdminStatusPill(
+        label = label,
+        color = color,
+        icon = icon
+    )
 }

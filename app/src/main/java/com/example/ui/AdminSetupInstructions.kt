@@ -3,8 +3,11 @@ package com.example.ui
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
@@ -21,11 +24,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
-fun AdminSetupInstructions(modifier: Modifier = Modifier) {
+fun AdminSetupInstructions(
+    modifier: Modifier = Modifier,
+    bottomPadding: Dp = 110.dp
+) {
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -304,122 +311,144 @@ USING (true);"""
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        contentPadding = PaddingValues(bottom = 90.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = bottomPadding + 20.dp)
     ) {
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.08f)
-                    .padding(16.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Storage, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(22.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Supabase Setup Checklist", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            AdminSurfaceCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AdminIconBadge(
+                        icon = Icons.Default.Storage,
+                        tint = AdminPalette.AccentPrimary,
+                        size = 38.dp,
+                        iconSize = 19.dp
+                    )
+                    Column {
+                        Text(
+                            text = "Supabase Setup Checklist",
+                            color = AdminPalette.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Required buckets, RLS policies, and schema configuration",
+                            color = AdminPalette.TextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
                 }
-                Spacer(modifier = Modifier.height(10.dp))
-                SetupStepItem("1. Storage Buckets", "Create 4 public buckets in Supabase Storage: 'music', 'covers', 'lyrics', and 'artist-images'.")
-                SetupStepItem("2. Storage Policies", "Set bucket policies to allow public reads and inserts.")
-                SetupStepItem("3. Run SQL Schema", "Copy and run the SQL below in Supabase SQL Editor.")
-                SetupStepItem("4. No Service Key Needed", "The app operates securely using your Supabase anon key + RLS policies.")
+                Spacer(modifier = Modifier.height(14.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SetupStepItem("01", "Storage Buckets", "Create 4 public buckets in Supabase Storage: 'music', 'covers', 'lyrics', and 'artist-images'.")
+                    SetupStepItem("02", "Storage Policies", "Set bucket policies to allow public reads and authenticated writes.")
+                    SetupStepItem("03", "Run SQL Schema", "Copy and run the SQL schema script below in Supabase SQL Editor.")
+                    SetupStepItem("04", "No Service Key Needed", "The app operates securely using your Supabase anon key + RLS policies.")
+                }
             }
         }
 
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.08f)
-                    .padding(16.dp)
-            ) {
+            AdminSurfaceCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("SQL Table Schema", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("SQL Table Schema", color = AdminPalette.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Tables, RLS rules & artist links", color = AdminPalette.TextSecondary, fontSize = 11.5.sp)
+                    }
                     Button(
                         onClick = {
                             clipboardManager.setText(AnnotatedString(sqlScript))
                             Toast.makeText(context, "SQL copied to clipboard", Toast.LENGTH_SHORT).show()
                         },
                         shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8).copy(alpha = 0.25f)),
-                        border = BorderStroke(0.5.dp, Color(0xFF38BDF8)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AdminPalette.AccentPrimarySoft,
+                            contentColor = AdminPalette.AccentPrimary
+                        ),
+                        border = BorderStroke(0.75.dp, AdminPalette.AccentPrimary.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Copy SQL", color = Color(0xFF38BDF8), fontSize = 11.5.sp)
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy SQL", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.45f))
+                        .background(AdminPalette.InsetSurface)
+                        .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(12.dp))
+                        .horizontalScroll(rememberScrollState())
                         .padding(12.dp)
                 ) {
                     Text(
                         text = sqlScript,
                         color = Color(0xFFBAE6FD),
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        lineHeight = 15.sp
+                        lineHeight = 16.sp
                     )
                 }
             }
         }
 
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlass(cornerRadius = 20.dp, borderWidth = 0.75.dp, alpha = 0.08f)
-                    .padding(16.dp)
-            ) {
+            AdminSurfaceCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Storage RLS Policies", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Storage RLS Policies", color = AdminPalette.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Bucket access rules for media files", color = AdminPalette.TextSecondary, fontSize = 11.5.sp)
+                    }
                     Button(
                         onClick = {
                             clipboardManager.setText(AnnotatedString(storageScript))
                             Toast.makeText(context, "Storage SQL copied", Toast.LENGTH_SHORT).show()
                         },
                         shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC084FC).copy(alpha = 0.25f)),
-                        border = BorderStroke(0.5.dp, Color(0xFFC084FC)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AdminPalette.AccentLavenderSoft,
+                            contentColor = AdminPalette.AccentLavender
+                        ),
+                        border = BorderStroke(0.75.dp, AdminPalette.AccentLavender.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Color(0xFFC084FC), modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Copy Policies", color = Color(0xFFC084FC), fontSize = 11.5.sp)
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy Policies", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.45f))
+                        .background(AdminPalette.InsetSurface)
+                        .border(0.75.dp, AdminPalette.BorderHairline, RoundedCornerShape(12.dp))
+                        .horizontalScroll(rememberScrollState())
                         .padding(12.dp)
                 ) {
                     Text(
                         text = storageScript,
                         color = Color(0xFFE9D5FF),
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        lineHeight = 15.sp
+                        lineHeight = 16.sp
                     )
                 }
             }
@@ -428,9 +457,45 @@ USING (true);"""
 }
 
 @Composable
-private fun SetupStepItem(title: String, description: String) {
-    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-        Text(text = title, color = Color(0xFF38BDF8), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        Text(text = description, color = Color.White.copy(alpha = 0.7f), fontSize = 11.5.sp)
+private fun SetupStepItem(stepNumber: String, title: String, description: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(AdminPalette.SubtleSurface)
+            .border(0.5.dp, AdminPalette.BorderHairline, RoundedCornerShape(12.dp))
+            .padding(11.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(AdminPalette.AccentPrimarySoft)
+                .border(0.5.dp, AdminPalette.AccentPrimary.copy(alpha = 0.35f), RoundedCornerShape(7.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = stepNumber,
+                color = AdminPalette.AccentPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                color = AdminPalette.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = description,
+                color = AdminPalette.TextSecondary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp
+            )
+        }
     }
 }

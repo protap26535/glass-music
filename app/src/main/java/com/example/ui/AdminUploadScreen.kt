@@ -5,11 +5,15 @@ import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -27,10 +31,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,7 +45,6 @@ import com.example.data.AdminMediaHelper
 import com.example.data.Song
 import com.example.data.SupabaseConfig
 import com.example.firebase.FirebaseManager
-import kotlinx.coroutines.launch
 
 @Composable
 fun AdminUploadScreen(
@@ -49,7 +55,8 @@ fun AdminUploadScreen(
     bottomPadding: Dp = 110.dp
 ) {
     val currentUser by viewModel.currentUser.collectAsState()
-    val isAdmin = currentUser?.isAdmin == true && currentUser?.email?.equals(FirebaseManager.ADMIN_EMAIL, ignoreCase = true) == true
+    val isAdmin = currentUser?.isAdmin == true &&
+        currentUser?.email?.equals(FirebaseManager.ADMIN_EMAIL, ignoreCase = true) == true
 
     if (!isAdmin) {
         AdminAccessDeniedView(
@@ -60,10 +67,9 @@ fun AdminUploadScreen(
     }
 
     val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
 
-    // Active Admin Tab: 0 = Single Upload, 1 = Bulk Upload, 2 = Manage, 3 = Notifications, 4 = Setup & SQL
+    // Active Admin Tab: 0 = Single, 1 = Bulk, 2 = Catalog, 3 = Artists, 4 = Alerts, 5 = Requests, 6 = Setup
     var selectedTab by rememberSaveable(initialTab) { mutableIntStateOf(initialTab) }
 
     // Media file selection state
@@ -102,8 +108,16 @@ fun AdminUploadScreen(
     val adminArtists by viewModel.adminArtists.collectAsState()
     val isAdminLoading by viewModel.isAdminLoading.collectAsState()
 
+    val liveSongsCount = remember(adminSongs) { adminSongs.count { it.isPublished } }
+    val featuredArtistsCount = remember(adminArtists) { adminArtists.count { it.isFeatured } }
+    val pendingRequestsCount = remember(adminSongRequests) {
+        adminSongRequests.count { it.status.equals("pending", ignoreCase = true) }
+    }
+
     LaunchedEffect(Unit) {
+        viewModel.loadAdminSongs()
         viewModel.loadAdminArtists()
+        viewModel.loadAdminSongRequests()
     }
 
     // Activity Result Launchers
@@ -135,7 +149,6 @@ fun AdminUploadScreen(
             audioMimeType = mime
 
             try {
-                // Auto-extract metadata tags & embedded artwork safely
                 val metadata = AdminMediaHelper.extractAudioMetadata(context, uri)
                 if (metadata.title.isNotBlank()) songTitle = metadata.title
                 if (metadata.artist.isNotBlank()) songArtist = metadata.artist
@@ -143,7 +156,6 @@ fun AdminUploadScreen(
                 if (metadata.genre.isNotBlank()) songGenre = metadata.genre
                 if (metadata.durationMs > 0) audioDurationMs = metadata.durationMs
 
-                // Extract embedded cover art if no cover chosen yet
                 if (coverUri == null && metadata.embeddedPicture != null && metadata.embeddedPicture.isNotEmpty()) {
                     val baseTitle = if (metadata.title.isNotBlank()) metadata.title else "cover"
                     val tempArtUri = AdminMediaHelper.savePictureBytesToTempFile(context, metadata.embeddedPicture, baseTitle)
@@ -289,25 +301,38 @@ fun AdminUploadScreen(
     if (showDuplicateDialog) {
         AlertDialog(
             onDismissRequest = { showDuplicateDialog = false },
-            containerColor = Color(0xFF13172B),
+            containerColor = AdminPalette.DialogSurface,
+            shape = RoundedCornerShape(22.dp),
             title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFF59E0B), modifier = Modifier.size(24.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Duplicate Track Detected", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AdminIconBadge(
+                        icon = Icons.Default.Warning,
+                        tint = AdminPalette.AccentWarning,
+                        size = 34.dp,
+                        iconSize = 18.dp
+                    )
+                    Text(
+                        text = "Duplicate Track Detected",
+                        color = AdminPalette.TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "A track with title \"${songTitle.trim()}\" by \"${songArtist.trim()}\" already exists in your Supabase catalogue.",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 13.5.sp
+                        text = "A track titled \"${songTitle.trim()}\" by ${songArtist.trim()} already exists in your catalog.",
+                        color = AdminPalette.TextPrimary.copy(alpha = 0.88f),
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Do you still want to upload this song as a new entry?",
-                        color = Color(0xFF38BDF8),
+                        text = "Would you like to upload this track as a separate catalog entry anyway?",
+                        color = AdminPalette.AccentPrimary,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium
                     )
@@ -319,14 +344,18 @@ fun AdminUploadScreen(
                         showDuplicateDialog = false
                         startUploadProcess(skipDuplicateCheck = true)
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8))
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdminPalette.AccentPrimary,
+                        contentColor = Color.Black
+                    )
                 ) {
-                    Text("Upload Anyway", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Upload Anyway", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showDuplicateDialog = false }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    Text("Cancel", color = AdminPalette.TextSecondary)
                 }
             }
         )
@@ -338,9 +367,9 @@ fun AdminUploadScreen(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF0F172A),
-                        Color(0xFF060913),
-                        Color(0xFF020617)
+                        AdminPalette.CanvasTop,
+                        AdminPalette.CanvasMid,
+                        AdminPalette.CanvasBottom
                     )
                 )
             )
@@ -351,86 +380,161 @@ fun AdminUploadScreen(
                 .statusBarsPadding()
                 .padding(horizontal = 16.dp)
         ) {
-            // --- Screen Header ---
+            // --- Refined Studio Header ---
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 8.dp, bottom = 12.dp),
+                    .padding(top = 10.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
                         onClick = { viewModel.navigateBack() },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color.White.copy(alpha = 0.08f), CircleShape)
+                        shape = CircleShape,
+                        color = AdminPalette.SubtleSurface,
+                        border = BorderStroke(0.75.dp, AdminPalette.BorderHairline),
+                        modifier = Modifier.size(40.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = AdminPalette.TextPrimary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
                         Text(
                             text = "Admin Media Studio",
-                            color = Color.White,
+                            color = AdminPalette.TextPrimary,
                             fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.4).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Supabase Storage & Catalogue",
-                            color = Color(0xFF38BDF8),
+                            text = "Catalog, Artists & Cloud Operations",
+                            color = AdminPalette.TextSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Surface(
+                    onClick = { viewModel.setScreen("songs") },
+                    shape = RoundedCornerShape(12.dp),
+                    color = AdminPalette.SubtleSurface,
+                    border = BorderStroke(0.75.dp, AdminPalette.BorderHairline),
+                    modifier = Modifier.heightIn(min = 38.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                            contentDescription = "Open Library",
+                            tint = AdminPalette.AccentPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Library",
+                            color = AdminPalette.TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
                     }
                 }
-
-                // Quick Library Shortcut
-                IconButton(
-                    onClick = { viewModel.setScreen("songs") },
-                    modifier = Modifier
-                        .size(38.dp)
-                        .background(Color.White.copy(alpha = 0.08f), CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.QueueMusic,
-                        contentDescription = "Open Library",
-                        tint = Color.White,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
             }
 
-            // --- Tab Navigation Switcher ---
+            // --- Compact Studio Overview KPI Strip ---
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(cornerRadius = 16.dp, borderWidth = 0.75.dp, alpha = 0.08f)
-                    .padding(4.dp)
+                    .padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AdminOverviewStatTile(
+                    label = "Catalog",
+                    value = "${adminSongs.size}",
+                    detail = "$liveSongsCount live",
+                    accentColor = AdminPalette.AccentPrimary,
+                    isActive = selectedTab == 2,
+                    onClick = {
+                        selectedTab = 2
+                        viewModel.loadAdminSongs()
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                AdminOverviewStatTile(
+                    label = "Artists",
+                    value = "${adminArtists.size}",
+                    detail = "$featuredArtistsCount featured",
+                    accentColor = AdminPalette.AccentLavender,
+                    isActive = selectedTab == 3,
+                    onClick = {
+                        selectedTab = 3
+                        viewModel.loadAdminArtists()
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                AdminOverviewStatTile(
+                    label = "Requests",
+                    value = "${adminSongRequests.size}",
+                    detail = if (pendingRequestsCount > 0) "$pendingRequestsCount pending" else "All clear",
+                    accentColor = if (pendingRequestsCount > 0) AdminPalette.AccentWarning else AdminPalette.AccentSuccess,
+                    isActive = selectedTab == 5,
+                    onClick = {
+                        selectedTab = 5
+                        viewModel.loadAdminSongRequests()
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // --- Segmented Pill Navigation Switcher ---
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlass(
+                        cornerRadius = 16.dp,
+                        borderWidth = 0.75.dp,
+                        alpha = 0.07f,
+                        refractBackdrop = false
+                    )
+                    .padding(5.dp)
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 AdminTabButton(
-                    title = "Single",
+                    title = "Upload",
                     icon = Icons.Default.CloudUpload,
                     isSelected = selectedTab == 0,
                     modifier = Modifier.testTag("admin_upload_tab"),
                     onClick = { selectedTab = 0 }
                 )
                 AdminTabButton(
-                    title = "Bulk Folder",
+                    title = "Bulk",
                     icon = Icons.Default.DriveFolderUpload,
                     isSelected = selectedTab == 1,
                     modifier = Modifier.testTag("admin_bulk_tab"),
                     onClick = { selectedTab = 1 }
                 )
                 AdminTabButton(
-                    title = "Manage (${adminSongs.size})",
+                    title = "Catalog",
+                    count = adminSongs.size,
                     icon = Icons.Default.FolderSpecial,
                     isSelected = selectedTab == 2,
                     modifier = Modifier.testTag("admin_manage_tab"),
@@ -440,7 +544,8 @@ fun AdminUploadScreen(
                     }
                 )
                 AdminTabButton(
-                    title = "Featured Artists (${adminArtists.size})",
+                    title = "Artists",
+                    count = adminArtists.size,
                     icon = Icons.Default.PeopleAlt,
                     isSelected = selectedTab == 3,
                     modifier = Modifier.testTag("admin_artists_tab"),
@@ -450,14 +555,16 @@ fun AdminUploadScreen(
                     }
                 )
                 AdminTabButton(
-                    title = "Push Alerts",
+                    title = "Alerts",
                     icon = Icons.Default.NotificationsActive,
                     isSelected = selectedTab == 4,
                     modifier = Modifier.testTag("admin_notifications_tab"),
                     onClick = { selectedTab = 4 }
                 )
                 AdminTabButton(
-                    title = "Requests (${adminSongRequests.size})",
+                    title = "Requests",
+                    count = pendingRequestsCount.takeIf { it > 0 } ?: adminSongRequests.size,
+                    highlightCount = pendingRequestsCount > 0,
                     icon = Icons.Default.MusicNote,
                     isSelected = selectedTab == 5,
                     modifier = Modifier.testTag("admin_requests_tab"),
@@ -467,7 +574,7 @@ fun AdminUploadScreen(
                     }
                 )
                 AdminTabButton(
-                    title = "Endpoints & SQL",
+                    title = "Setup & SQL",
                     icon = Icons.Default.Code,
                     isSelected = selectedTab == 6,
                     modifier = Modifier.testTag("admin_setup_tab"),
@@ -484,7 +591,7 @@ fun AdminUploadScreen(
                     .fillMaxWidth()
                     .weight(1f),
                 transitionSpec = {
-                    fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(180))
+                    fadeIn(animationSpec = tween(200)) togetherWith fadeOut(animationSpec = tween(160))
                 },
                 label = "admin_tabs"
             ) { tab ->
@@ -539,31 +646,101 @@ fun AdminUploadScreen(
                                 onSongSelected()
                             }
                         },
-                        onViewOnlineLibrary = { viewModel.setScreen("songs") }
+                        onViewOnlineLibrary = { viewModel.setScreen("songs") },
+                        bottomPadding = bottomPadding
                     )
                     1 -> BulkUploadScreen(
-                        viewModel = viewModel
+                        viewModel = viewModel,
+                        bottomPadding = bottomPadding
                     )
                     2 -> AdminSongManager(
                         viewModel = viewModel,
                         songs = adminSongs,
                         isLoading = isAdminLoading,
                         onSongSelected = onSongSelected,
-                        onSwitchToUploadTab = { selectedTab = 0 }
+                        onSwitchToUploadTab = { selectedTab = 0 },
+                        bottomPadding = bottomPadding
                     )
                     3 -> AdminFeaturedArtistsManager(
-                        viewModel = viewModel
+                        viewModel = viewModel,
+                        bottomPadding = bottomPadding
                     )
                     4 -> AdminNotificationScreen(
-                        viewModel = viewModel
+                        viewModel = viewModel,
+                        bottomPadding = bottomPadding
                     )
                     5 -> AdminSongRequestsManager(
-                        viewModel = viewModel
+                        viewModel = viewModel,
+                        bottomPadding = bottomPadding
                     )
-                    6 -> AdminSetupInstructions()
+                    6 -> AdminSetupInstructions(
+                        bottomPadding = bottomPadding
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AdminOverviewStatTile(
+    label: String,
+    value: String,
+    detail: String,
+    accentColor: Color,
+    isActive: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (isActive) accentColor.copy(alpha = 0.12f) else AdminPalette.SubtleSurface
+            )
+            .border(
+                width = if (isActive) 1.dp else 0.75.dp,
+                color = if (isActive) accentColor.copy(alpha = 0.45f) else AdminPalette.BorderHairline,
+                shape = RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = AdminPalette.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(accentColor)
+            )
+        }
+        Text(
+            text = value,
+            color = AdminPalette.TextPrimary,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.3).sp
+        )
+        Text(
+            text = detail,
+            color = accentColor.copy(alpha = 0.9f),
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -575,18 +752,21 @@ fun AdminAccessDeniedView(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF0B0F19))
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(AdminPalette.CanvasTop, AdminPalette.CanvasBottom)
+                )
+            )
             .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(cornerRadius = 24.dp, borderWidth = 1.dp, alpha = 0.12f)
-                .padding(24.dp),
-            contentAlignment = Alignment.Center
+        AdminSurfaceCard(
+            cornerRadius = 24.dp,
+            alpha = 0.10f,
+            contentPadding = PaddingValues(26.dp)
         ) {
             Column(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -594,43 +774,44 @@ fun AdminAccessDeniedView(
                     modifier = Modifier
                         .size(64.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFFEF4444).copy(alpha = 0.15f))
-                        .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.4f), CircleShape),
+                        .background(AdminPalette.AccentDangerSoft)
+                        .border(1.dp, AdminPalette.AccentDanger.copy(alpha = 0.35f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Lock,
                         contentDescription = "Access Denied",
-                        tint = Color(0xFFF87171),
-                        modifier = Modifier.size(32.dp)
+                        tint = AdminPalette.AccentDanger,
+                        modifier = Modifier.size(30.dp)
                     )
                 }
 
                 Text(
                     text = "Access Denied",
-                    color = Color.White,
+                    color = AdminPalette.TextPrimary,
                     fontWeight = FontWeight.Bold,
                     fontSize = 20.sp
                 )
 
                 Text(
                     text = "Administrator privileges are required to access Admin Media Studio & Push Notifications. Please sign in with the authorized administrator account (${FirebaseManager.ADMIN_EMAIL}).",
-                    color = Color.White.copy(alpha = 0.7f),
+                    color = AdminPalette.TextSecondary,
                     fontSize = 13.5.sp,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    textAlign = TextAlign.Center,
                     lineHeight = 20.sp
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
 
                 Button(
                     onClick = onReturnToSettings,
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White.copy(alpha = 0.12f),
-                        contentColor = Color.White
+                        containerColor = AdminPalette.ElevatedSurface,
+                        contentColor = AdminPalette.TextPrimary
                     ),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
+                    border = BorderStroke(0.75.dp, AdminPalette.BorderMedium),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -644,24 +825,63 @@ fun AdminAccessDeniedView(
 @Composable
 private fun AdminTabButton(
     title: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     isSelected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    count: Int? = null,
+    highlightCount: Boolean = false
 ) {
-    Button(
+    Surface(
         onClick = onClick,
-        modifier = modifier.height(38.dp),
-        shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (isSelected) Color(0xFF38BDF8).copy(alpha = 0.25f) else Color.Transparent,
-            contentColor = if (isSelected) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.7f)
-        ),
-        border = if (isSelected) BorderStroke(0.75.dp, Color(0xFF38BDF8).copy(alpha = 0.6f)) else null,
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+        modifier = modifier.heightIn(min = 38.dp),
+        shape = RoundedCornerShape(11.dp),
+        color = if (isSelected) AdminPalette.AccentPrimarySoft else Color.Transparent,
+        border = if (isSelected) BorderStroke(0.75.dp, AdminPalette.AccentPrimary.copy(alpha = 0.55f)) else null
     ) {
-        Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(15.dp))
-        Spacer(modifier = Modifier.width(5.dp))
-        Text(text = title, fontSize = 11.5.sp, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium)
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (isSelected) AdminPalette.AccentPrimary else AdminPalette.TextSecondary,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = title,
+                color = if (isSelected) AdminPalette.AccentPrimary else AdminPalette.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+            if (count != null && count > 0) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            when {
+                                highlightCount -> AdminPalette.AccentWarningSoft
+                                isSelected -> AdminPalette.AccentPrimary.copy(alpha = 0.22f)
+                                else -> Color.White.copy(alpha = 0.09f)
+                            }
+                        )
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = count.toString(),
+                        color = when {
+                            highlightCount -> AdminPalette.AccentWarning
+                            isSelected -> AdminPalette.AccentPrimary
+                            else -> AdminPalette.TextSecondary
+                        },
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
     }
 }
